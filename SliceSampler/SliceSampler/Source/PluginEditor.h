@@ -1,0 +1,117 @@
+#pragma once
+#include "PluginProcessor.h"
+#include "WaveformView.h"
+#include "GridView.h"
+
+//==============================================================================
+// Keyboard that tints the keys that do something (for the active sample).
+class MappedKeyboard : public juce::MidiKeyboardComponent
+{
+public:
+    MappedKeyboard (juce::MidiKeyboardState& s, SliceSamplerProcessor& p)
+        : juce::MidiKeyboardComponent (s, juce::MidiKeyboardComponent::horizontalKeyboard), proc (p) {}
+
+    void drawWhiteNote (int note, juce::Graphics& g, juce::Rectangle<float> area,
+                        bool isDown, bool isOver, juce::Colour line, juce::Colour text) override;
+    void drawBlackNote (int note, juce::Graphics& g, juce::Rectangle<float> area,
+                        bool isDown, bool isOver, juce::Colour fill) override;
+private:
+    enum class Tint { none, range, mapped, selected };
+    Tint tintFor (int note) const;
+    SliceSamplerProcessor& proc;
+};
+
+//==============================================================================
+class SliceSamplerEditor : public juce::AudioProcessorEditor,
+                           private juce::Timer,
+                           private juce::MidiKeyboardStateListener
+{
+public:
+    explicit SliceSamplerEditor (SliceSamplerProcessor&);
+    ~SliceSamplerEditor() override;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    using SliderAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
+    using ComboAtt  = juce::AudioProcessorValueTreeState::ComboBoxAttachment;
+    using ButtonAtt = juce::AudioProcessorValueTreeState::ButtonAttachment;
+
+    void timerCallback() override;
+    void handleNoteOn (juce::MidiKeyboardState*, int, int note, float) override;
+    void handleNoteOff (juce::MidiKeyboardState*, int, int, float) override {}
+
+    void finishLearn (int note);
+    void chooseAndLoad();
+    void chooseAndExport();
+    void loadFile (const juce::File&);
+    void bindSamplePitch();
+    void refreshPresets();
+    void generate();
+    void clearLane();
+    void clearGrid();
+    void updateInfoLabel();
+
+    void setupSlider (juce::Slider&, juce::Label&, const juce::String& text, const juce::String& suffix = {});
+    void setupKnob (juce::Slider&, juce::Label&, const juce::String& text);
+    void setupLabel (juce::Label&, const juce::String& text);
+    void setupTag (juce::Label&, const juce::String& text);
+
+    SliceSamplerProcessor& proc;
+    WaveformView waveform;
+    GridView grid;
+    MappedKeyboard keyboard;
+
+    // file / slots
+    juce::TextButton loadButton { "Load..." }, fitButton { "Fit" }, exportButton { "Export slices..." },
+                     unloadButton { "Unload" };
+    juce::TextButton slotButtons[SliceSamplerProcessor::numSlots];
+    juce::Label fileLabel;
+
+    // slicing tools
+    juce::TextButton detectButton { "Detect" }, gridButton { "Slice to grid" },
+                     autoBpmButton { "Auto" }, clearButton { "Clear" };
+    juce::Label transTag, gridTag, sensLabel, bpmLabel;
+    juce::Slider sensSlider, bpmSlider;
+    juce::ComboBox divBox;
+
+    // selected slice / key map
+    juce::Label sliceTag, sliceInfo, startLabel;
+    juce::TextButton learnButton { "Learn key" }, unassignButton { "Unassign" },
+                     resetMapButton { "Reset map" }, deleteButton { "Delete slice" };
+    juce::Slider startSlider;
+
+    // playback + pitch
+    juce::Label playTag, gainLabel, attackLabel, releaseLabel, rootLabel, samplePitchLabel, slicePitchLabel;
+    juce::Slider gainSlider, attackSlider, releaseSlider, rootSlider, samplePitchKnob, slicePitchKnob;
+    juce::ComboBox playModeBox, triggerBox;
+    juce::ToggleButton chokeButton { "Mono choke" }, loopButton { "Loop" };
+
+    // grid transport
+    juce::TextButton playButton { "Play" };
+    juce::Label gridTransTag, stepsLabel, rateLabel, swingLabel, tempoLabel;
+    juce::Slider stepsSlider, swingSlider, tempoSlider;
+    juce::ComboBox rateBox;
+    juce::ToggleButton gridOnButton { "Grid on" }, laneChokeButton { "Lane choke" };
+
+    // generator
+    juce::Label genTag, hitsLabel, rotLabel, varLabel, poolLabel, orderLabel, seedLabel;
+    juce::ComboBox algoBox, presetBox, poolBox, orderBox, targetBox;
+    juce::Slider hitsSlider, rotSlider, varSlider, seedSlider;
+    juce::TextButton generateButton { "Generate" }, rerollButton { "Reroll" },
+                     clearLaneButton { "Clear lane" }, clearGridButton { "Clear grid" };
+
+    std::unique_ptr<SliderAtt> sensAtt, bpmAtt, gainAtt, attackAtt, releaseAtt, startAtt, rootAtt,
+                               samplePitchAtt, stepsAtt, swingAtt, tempoAtt;
+    std::unique_ptr<ComboAtt> divAtt, triggerAtt, playModeAtt, rateAtt;
+    std::unique_ptr<ButtonAtt> chokeAtt, loopAtt, gridOnAtt, laneChokeAtt;
+
+    std::unique_ptr<juce::FileChooser> chooser;
+    std::atomic<bool> learning { false };
+    std::atomic<int> learnedNote { -1 };
+    int lastStartVal = 36, lastSlot = -1;
+    juce::String lastFileLabel, lastInfo;
+
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SliceSamplerEditor)
+};

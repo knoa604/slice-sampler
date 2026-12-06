@@ -1,0 +1,671 @@
+#include "PluginEditor.h"
+#include "Look.h"
+#include "RhythmGenerator.h"
+
+using Slice = SliceSamplerProcessor::Slice;
+using Cell  = SliceSamplerProcessor::Cell;
+
+//==============================================================================
+// MappedKeyboard
+//==============================================================================
+MappedKeyboard::Tint MappedKeyboard::tintFor (int note) const
+{
+    if (proc.getNumSlices() == 0) return Tint::none;
+
+    if (proc.isPitchedMode())
+        return note == proc.getRootNote() ? Tint::selected : Tint::range;
+
+    const int idx = proc.sliceForNote (note);
+    if (idx < 0) return Tint::none;
+    return idx == proc.getSelected() ? Tint::selected : Tint::mapped;
+}
+
+void MappedKeyboard::drawWhiteNote (int note, juce::Graphics& g, juce::Rectangle<float> area,
+                                    bool isDown, bool isOver, juce::Colour line, juce::Colour text)
+{
+    juce::MidiKeyboardComponent::drawWhiteNote (note, g, area, isDown, isOver, line, text);
+    const auto c = look::slot (proc.getActiveSlot());
+    switch (tintFor (note))
+    {
+        case Tint::range:    g.setColour (c.withAlpha (0.14f)); break;
+        case Tint::mapped:   g.setColour (c.withAlpha (0.50f)); break;
+        case Tint::selected: g.setColour (look::marker.withAlpha (0.80f)); break;
+        default: return;
+    }
+    g.fillRect (area.reduced (1.f));
+}
+
+void MappedKeyboard::drawBlackNote (int note, juce::Graphics& g, juce::Rectangle<float> area,
+                                    bool isDown, bool isOver, juce::Colour fill)
+{
+    juce::MidiKeyboardComponent::drawBlackNote (note, g, area, isDown, isOver, fill);
+    const auto c = look::slot (proc.getActiveSlot());
+    switch (tintFor (note))
+    {
+        case Tint::range:    g.setColour (c.withAlpha (0.25f)); break;
+        case Tint::mapped:   g.setColour (c.withAlpha (0.65f)); break;
+        case Tint::selected: g.setColour (look::marker.withAlpha (0.90f)); break;
+        default: return;
+    }
+    g.fillRect (area.reduced (1.f));
+}
+
+//==============================================================================
+// Editor
+//==============================================================================
+SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
+    : juce::AudioProcessorEditor (&p), proc (p), waveform (p), grid (p), keyboard (p.keyboardState, p)
+{
+    addAndMakeVisible (waveform);
+    addAndMakeVisible (grid);
+    addAndMakeVisible (keyboard);
+    keyboard.setAvailableRange (0, 127);
+    keyboard.setLowestVisibleKey (0);
+    keyboard.setScrollButtonsVisible (false);
+    keyboard.setKeyPressBaseOctave (3);
+
+    for (auto* b : { &loadButton, &fitButton, &exportButton, &unloadButton, &detectButton, &gridButton,
+                     &autoBpmButton, &clearButton, &learnButton, &unassignButton, &resetMapButton,
+                     &deleteButton, &playButton, &generateButton, &rerollButton, &clearLaneButton,
+                     &clearGridButton })
+        addAndMakeVisible (b);
+
+    for (auto* c : { &divBox, &playModeBox, &triggerBox, &rateBox, &algoBox, &presetBox, &poolBox,
+                     &orderBox, &targetBox })
+        addAndMakeVisible (c);
+
+    for (auto* t : { &chokeButton, &loopButton, &gridOnButton, &laneChokeButton })
+        addAndMakeVisible (t);
+
+    // ---- sample slots ----
+    for (int i = 0; i < SliceSamplerProcessor::numSlots; ++i)
+    {
+        auto& b = slotButtons[i];
+        addAndMakeVisible (b);
+        b.setClickingTogglesState (true);
+        b.setRadioGroupId (1001);
+        b.setColour (juce::TextButton::buttonOnColourId, look::slot (i));
+        b.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+        b.setColour (juce::TextButton::textColourOffId, look::slot (i).brighter (0.2f));
+        b.onClick = [this, i] { if (slotButtons[i].getToggleState()) proc.setActiveSlot (i); };
+    }
+    slotButtons[0].setToggleState (true, juce::dontSendNotification);
+
+    fileLabel.setColour (juce::Label::textColourId, look::dim);
+    addAndMakeVisible (fileLabel);
+    sliceInfo.setColour (juce::Label::textColourId, juce::Colours::white.withAlpha (0.85f));
+    addAndMakeVisible (sliceInfo);
+
+    setupTag (transTag, "TRANSIENTS");
+    setupTag (gridTag, "BEAT GRID");
+    setupTag (sliceTag, "SLICE");
+    setupTag (playTag, "PLAY");
+    setupTag (gridTransTag, "GRID");
+    setupTag (genTag, "GENERATE");
+
+    learnButton.setClickingTogglesState (true);
+    learnButton.setColour (juce::TextButton::buttonOnColourId, look::marker);
+    learnButton.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+    playButton.setClickingTogglesState (true);
+    playButton.setColour (juce::TextButton::buttonOnColourId, look::accent);
+    playButton.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+    playButton.setToggleState (proc.internalRun.load(), juce::dontSendNotification);
+    playButton.setButtonText (proc.internalRun.load() ? "Stop" : "Play");
+
+    // ---- sliders ----
+    setupSlider (sensSlider, sensLabel, "Sensitivity");
+    setupSlider (bpmSlider, bpmLabel, "BPM");
+    setupSlider (gainSlider, gainLabel, "Gain", " dB");
+    setupSlider (attackSlider, attackLabel, "Attack", " ms");
+    setupSlider (releaseSlider, releaseLabel, "Release", " ms");
+    setupSlider (startSlider, startLabel, "Map start");
+    setupSlider (rootSlider, rootLabel, "Root note");
+    setupSlider (stepsSlider, stepsLabel, "Steps");
+    setupSlider (swingSlider, swingLabel, "Swing");
+    setupSlider (tempoSlider, tempoLabel, "Tempo", " bpm");
+    setupSlider (hitsSlider, hitsLabel, "Hits");
+    setupSlider (rotSlider, rotLabel, "Rotate");
+    setupSlider (varSlider, varLabel, "Variation");
+    setupSlider (seedSlider, seedLabel, "Seed");
+    setupKnob (samplePitchKnob, samplePitchLabel, "SAMPLE PITCH");
+    setupKnob (slicePitchKnob, slicePitchLabel, "SLICE PITCH");
+
+    for (auto* s : { &startSlider, &rootSlider })
+    {
+        s->setNumDecimalPlacesToDisplay (0);
+        s->textFromValueFunction = [] (double v) { return look::noteName ((int) v); };
+    }
+    swingSlider.textFromValueFunction = [] (double v) { return juce::String ((int) std::lround (v * 100.0)) + " %"; };
+
+    hitsSlider.setRange (1, 32, 1);   hitsSlider.setValue (5, juce::dontSendNotification);
+    rotSlider.setRange (0, 31, 1);    rotSlider.setValue (0, juce::dontSendNotification);
+    varSlider.setRange (0.0, 1.0, 0.01); varSlider.setValue (0.0, juce::dontSendNotification);
+    seedSlider.setRange (0, 9999, 1); seedSlider.setValue (1, juce::dontSendNotification);
+
+    // ---- combos ----
+    setupLabel (poolLabel, "Pool");
+    setupLabel (orderLabel, "Order");
+    divBox.addItemList ({ "1 bar", "1/2 note", "1/4 (beat)", "1/8", "1/16" }, 1);
+    triggerBox.addItemList ({ "One-shot", "Gate" }, 1);
+    playModeBox.addItemList ({ "Chop", "Pitched" }, 1);
+    rateBox.addItemList ({ "1/4", "1/8", "1/16", "1/32" }, 1);
+    algoBox.addItemList ({ "Euclidean", "Pattern library", "Cellular automaton",
+                           "Probability (metric)", "Number sequences" }, 1);
+    poolBox.addItemList ({ "Active sample", "All samples", "Lane = sample" }, 1);
+    orderBox.addItemList ({ "In order", "Reverse", "Ping-pong", "Random", "Random walk",
+                            "Stutter", "Original position" }, 1);
+    targetBox.addItemList ({ "Selected lane", "All lanes" }, 1);
+    algoBox.setSelectedItemIndex (0, juce::dontSendNotification);
+    poolBox.setSelectedItemIndex (1, juce::dontSendNotification);
+    orderBox.setSelectedItemIndex (0, juce::dontSendNotification);
+    targetBox.setSelectedItemIndex (0, juce::dontSendNotification);
+    refreshPresets();
+
+    // ---- parameter attachments ----
+    sensAtt     = std::make_unique<SliderAtt> (proc.apvts, "sensitivity", sensSlider);
+    bpmAtt      = std::make_unique<SliderAtt> (proc.apvts, "bpm", bpmSlider);
+    gainAtt     = std::make_unique<SliderAtt> (proc.apvts, "gain", gainSlider);
+    attackAtt   = std::make_unique<SliderAtt> (proc.apvts, "attack", attackSlider);
+    releaseAtt  = std::make_unique<SliderAtt> (proc.apvts, "release", releaseSlider);
+    startAtt    = std::make_unique<SliderAtt> (proc.apvts, "startNote", startSlider);
+    rootAtt     = std::make_unique<SliderAtt> (proc.apvts, "rootNote", rootSlider);
+    stepsAtt    = std::make_unique<SliderAtt> (proc.apvts, "steps", stepsSlider);
+    swingAtt    = std::make_unique<SliderAtt> (proc.apvts, "swing", swingSlider);
+    tempoAtt    = std::make_unique<SliderAtt> (proc.apvts, "seqTempo", tempoSlider);
+    divAtt      = std::make_unique<ComboAtt>  (proc.apvts, "division", divBox);
+    triggerAtt  = std::make_unique<ComboAtt>  (proc.apvts, "mode", triggerBox);
+    playModeAtt = std::make_unique<ComboAtt>  (proc.apvts, "playMode", playModeBox);
+    rateAtt     = std::make_unique<ComboAtt>  (proc.apvts, "rate", rateBox);
+    chokeAtt    = std::make_unique<ButtonAtt> (proc.apvts, "choke", chokeButton);
+    loopAtt     = std::make_unique<ButtonAtt> (proc.apvts, "loop", loopButton);
+    gridOnAtt   = std::make_unique<ButtonAtt> (proc.apvts, "gridOn", gridOnButton);
+    laneChokeAtt = std::make_unique<ButtonAtt> (proc.apvts, "laneChoke", laneChokeButton);
+    bindSamplePitch();
+
+    lastStartVal = (int) startSlider.getValue();
+
+    // ---- callbacks ----
+    sensSlider.onValueChange = [this]
+    {
+        if (sensSlider.isMouseButtonDown() && proc.getSample().getNumSamples() > 0)
+            proc.sliceByTransients();
+    };
+    startSlider.onDragStart = [this] { lastStartVal = (int) startSlider.getValue(); };
+    startSlider.onValueChange = [this]
+    {
+        if (! startSlider.isMouseButtonDown()) return;
+        const int v = (int) startSlider.getValue();
+        proc.shiftKeys (v - lastStartVal);
+        lastStartVal = v;
+    };
+    slicePitchKnob.onValueChange = [this]
+    {
+        proc.setSlicePitch (proc.getSelected(), (float) slicePitchKnob.getValue());
+    };
+
+    waveform.onFileDropped = [this] (const juce::File& f) { loadFile (f); };
+    loadButton.onClick     = [this] { chooseAndLoad(); };
+    exportButton.onClick   = [this] { chooseAndExport(); };
+    unloadButton.onClick   = [this] { proc.unloadSlot (proc.getActiveSlot()); };
+    fitButton.onClick      = [this] { waveform.zoomFit(); };
+    detectButton.onClick   = [this] { proc.sliceByTransients(); };
+    gridButton.onClick     = [this] { proc.sliceByGrid(); };
+    clearButton.onClick    = [this] { proc.setSlicesFromPoints ({}); };
+    autoBpmButton.onClick  = [this] { proc.guessBpmFromLength(); };
+    deleteButton.onClick   = [this] { waveform.deleteSelected(); };
+    resetMapButton.onClick = [this] { proc.resetKeys(); };
+    unassignButton.onClick = [this] { proc.unassignKey (proc.getSelected()); };
+    learnButton.onClick    = [this] { learnedNote = -1; learning = learnButton.getToggleState(); };
+
+    playButton.onClick = [this]
+    {
+        proc.internalRun = playButton.getToggleState();
+        playButton.setButtonText (playButton.getToggleState() ? "Stop" : "Play");
+    };
+
+    algoBox.onChange     = [this] { refreshPresets(); };
+    generateButton.onClick  = [this] { generate(); };
+    rerollButton.onClick    = [this]
+    {
+        seedSlider.setValue (juce::Random::getSystemRandom().nextInt (10000));
+        generate();
+    };
+    clearLaneButton.onClick = [this] { clearLane(); };
+    clearGridButton.onClick = [this] { clearGrid(); };
+
+    proc.keyboardState.addListener (this);
+
+    setResizable (true, true);
+    setResizeLimits (980, 780, 1800, 1200);
+    setSize (1100, 900);
+    startTimerHz (20);
+}
+
+SliceSamplerEditor::~SliceSamplerEditor()
+{
+    proc.keyboardState.removeListener (this);
+}
+
+//==============================================================================
+void SliceSamplerEditor::setupSlider (juce::Slider& s, juce::Label& l, const juce::String& text, const juce::String& suffix)
+{
+    s.setSliderStyle (juce::Slider::LinearHorizontal);
+    s.setTextBoxStyle (juce::Slider::TextBoxRight, false, 62, 20);
+    s.setTextValueSuffix (suffix);
+    s.setColour (juce::Slider::trackColourId, look::accent);
+    s.setColour (juce::Slider::thumbColourId, look::accent.brighter (0.3f));
+    setupLabel (l, text);
+    l.setJustificationType (juce::Justification::centredRight);
+    addAndMakeVisible (s);
+}
+
+void SliceSamplerEditor::setupKnob (juce::Slider& s, juce::Label& l, const juce::String& text)
+{
+    s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+    s.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 80, 18);
+    s.setRange (-24.0, 24.0, 0.01);
+    s.setDoubleClickReturnValue (true, 0.0);
+    s.setTextValueSuffix (" st");
+    s.setColour (juce::Slider::rotarySliderFillColourId, look::marker);
+    s.setColour (juce::Slider::thumbColourId, juce::Colours::white);
+    setupLabel (l, text);
+    l.setJustificationType (juce::Justification::centred);
+    addAndMakeVisible (s);
+}
+
+void SliceSamplerEditor::setupLabel (juce::Label& l, const juce::String& text)
+{
+    l.setText (text, juce::dontSendNotification);
+    l.setColour (juce::Label::textColourId, look::dim);
+    addAndMakeVisible (l);
+}
+
+void SliceSamplerEditor::setupTag (juce::Label& l, const juce::String& text)
+{
+    l.setText (text, juce::dontSendNotification);
+    l.setColour (juce::Label::textColourId, look::marker);
+    l.setFont (juce::Font (13.f, juce::Font::bold));
+    addAndMakeVisible (l);
+}
+
+void SliceSamplerEditor::bindSamplePitch()
+{
+    samplePitchAtt.reset();
+    samplePitchAtt = std::make_unique<SliderAtt> (proc.apvts, "pitch" + juce::String (proc.getActiveSlot()), samplePitchKnob);
+    samplePitchLabel.setText ("SAMPLE " + look::slotLetter (proc.getActiveSlot()) + " PITCH", juce::dontSendNotification);
+    samplePitchKnob.setColour (juce::Slider::rotarySliderFillColourId, look::slot (proc.getActiveSlot()));
+}
+
+void SliceSamplerEditor::paint (juce::Graphics& g) { g.fillAll (look::bg); }
+
+void SliceSamplerEditor::resized()
+{
+    auto r = getLocalBounds().reduced (10);
+    auto place = [] (juce::Rectangle<int>& row, juce::Component& c, int w, int gap = 6)
+    {
+        c.setBounds (row.removeFromLeft (w));
+        row.removeFromLeft (gap);
+    };
+
+    // file bar
+    auto top = r.removeFromTop (28);
+    loadButton.setBounds (top.removeFromLeft (80));
+    top.removeFromLeft (8);
+    exportButton.setBounds (top.removeFromRight (130));
+    top.removeFromRight (6);
+    fitButton.setBounds (top.removeFromRight (50));
+    fileLabel.setBounds (top);
+    r.removeFromTop (4);
+
+    // sample slots
+    auto slotRow = r.removeFromTop (30);
+    unloadButton.setBounds (slotRow.removeFromRight (80));
+    slotRow.removeFromRight (8);
+    const int sw = (slotRow.getWidth() - 3 * 6) / SliceSamplerProcessor::numSlots;
+    for (int i = 0; i < SliceSamplerProcessor::numSlots; ++i)
+        place (slotRow, slotButtons[i], sw);
+    r.removeFromTop (4);
+
+    // slicing tools
+    auto row = r.removeFromTop (28);
+    place (row, transTag, 92, 0);
+    place (row, sensLabel, 70, 0);
+    place (row, sensSlider, 140, 4);
+    place (row, detectButton, 60, 16);
+    place (row, gridTag, 72, 0);
+    place (row, bpmLabel, 34, 0);
+    place (row, bpmSlider, 140, 4);
+    place (row, autoBpmButton, 44, 4);
+    place (row, divBox, 96, 4);
+    place (row, gridButton, 96, 10);
+    place (row, clearButton, 56);
+    r.removeFromTop (4);
+
+    // selected-slice tools
+    row = r.removeFromTop (28);
+    place (row, sliceTag, 52, 0);
+    place (row, sliceInfo, 290, 8);
+    place (row, learnButton, 84);
+    place (row, unassignButton, 76);
+    place (row, resetMapButton, 80);
+    place (row, deleteButton, 90, 16);
+    place (row, startLabel, 70, 0);
+    place (row, startSlider, 150);
+    r.removeFromTop (6);
+
+    // ---- bottom up ----
+    keyboard.setBounds (r.removeFromBottom (72));
+    keyboard.setKeyWidth ((float) keyboard.getWidth() / 75.f);
+    r.removeFromBottom (6);
+
+    grid.setBounds (r.removeFromBottom (150));
+    r.removeFromBottom (6);
+
+    auto gen2 = r.removeFromBottom (28);
+    r.removeFromBottom (4);
+    auto gen1 = r.removeFromBottom (28);
+    r.removeFromBottom (4);
+    auto transport = r.removeFromBottom (28);
+    r.removeFromBottom (8);
+
+    place (gen2, poolLabel, 34, 0);
+    place (gen2, poolBox, 130, 10);
+    place (gen2, orderLabel, 40, 0);
+    place (gen2, orderBox, 130, 10);
+    place (gen2, seedLabel, 36, 0);
+    place (gen2, seedSlider, 110, 4);
+    place (gen2, rerollButton, 56, 10);
+    place (gen2, targetBox, 110, 10);
+    place (gen2, generateButton, 80);
+    place (gen2, clearLaneButton, 80);
+    place (gen2, clearGridButton, 80);
+
+    place (gen1, genTag, 74, 0);
+    place (gen1, algoBox, 140, 6);
+    place (gen1, presetBox, 150, 10);
+    place (gen1, hitsLabel, 74, 0);
+    place (gen1, hitsSlider, 130, 6);
+    place (gen1, rotLabel, 54, 0);
+    place (gen1, rotSlider, 110, 6);
+    place (gen1, varLabel, 66, 0);
+    place (gen1, varSlider, 110);
+
+    place (transport, gridTransTag, 44, 0);
+    place (transport, playButton, 66, 10);
+    place (transport, stepsLabel, 44, 0);
+    place (transport, stepsSlider, 130, 10);
+    place (transport, rateLabel, 40, 0);
+    place (transport, rateBox, 70, 10);
+    place (transport, swingLabel, 46, 0);
+    place (transport, swingSlider, 110, 10);
+    place (transport, tempoLabel, 50, 0);
+    place (transport, tempoSlider, 130, 10);
+    place (transport, gridOnButton, 90);
+    place (transport, laneChokeButton, 100);
+
+    // playback controls (left) + pitch knobs (right)
+    auto block = r.removeFromBottom (96);
+    r.removeFromBottom (8);
+    auto knobs = block.removeFromRight (240);
+    auto k1 = knobs.removeFromLeft (120), k2 = knobs;
+    samplePitchLabel.setBounds (k1.removeFromTop (16));
+    samplePitchKnob.setBounds (k1);
+    slicePitchLabel.setBounds (k2.removeFromTop (16));
+    slicePitchKnob.setBounds (k2);
+
+    auto ctl = block.removeFromTop (28);
+    place (ctl, gainLabel, 36, 0);
+    place (ctl, gainSlider, 140, 12);
+    place (ctl, attackLabel, 46, 0);
+    place (ctl, attackSlider, 140, 12);
+    place (ctl, releaseLabel, 56, 0);
+    place (ctl, releaseSlider, 140);
+    block.removeFromTop (6);
+
+    auto play = block.removeFromTop (28);
+    place (play, playTag, 44, 0);
+    place (play, playModeBox, 90, 14);
+    place (play, rootLabel, 74, 0);
+    place (play, rootSlider, 150, 14);
+    place (play, loopButton, 70, 14);
+    place (play, triggerBox, 90, 6);
+    place (play, chokeButton, 100);
+
+    waveform.setBounds (r);
+}
+
+//==============================================================================
+// Learn + generator
+//==============================================================================
+void SliceSamplerEditor::handleNoteOn (juce::MidiKeyboardState*, int, int note, float)
+{
+    // May run on the audio thread (hardware MIDI) or the message thread (on-screen keys).
+    if (learning.load()) learnedNote = note;
+}
+
+void SliceSamplerEditor::finishLearn (int note)
+{
+    if (proc.isPitchedMode())
+    {
+        if (auto* p = proc.apvts.getParameter ("rootNote"))
+            p->setValueNotifyingHost (p->convertTo0to1 ((float) note));
+    }
+    else
+    {
+        proc.assignKey (proc.getSelected(), note);
+    }
+    learning = false;
+    learnButton.setToggleState (false, juce::dontSendNotification);
+}
+
+void SliceSamplerEditor::refreshPresets()
+{
+    const auto alg = (rhythm::Algorithm) juce::jmax (0, algoBox.getSelectedItemIndex());
+    const auto names = rhythm::presetNames (alg);
+
+    presetBox.clear (juce::dontSendNotification);
+    if (names.empty())
+    {
+        presetBox.addItem ("-", 1);
+        presetBox.setEnabled (false);
+    }
+    else
+    {
+        int id = 1;
+        for (auto& n : names) presetBox.addItem (juce::String (n), id++);
+        presetBox.setEnabled (true);
+    }
+    presetBox.setSelectedItemIndex (0, juce::dontSendNotification);
+
+    hitsLabel.setText (alg == rhythm::Algorithm::Cellular ? "Generations"
+                       : alg == rhythm::Algorithm::Library ? "(unused)" : "Hits", juce::dontSendNotification);
+    hitsSlider.setEnabled (alg != rhythm::Algorithm::Library);
+}
+
+void SliceSamplerEditor::generate()
+{
+    using namespace rhythm;
+    const int numSlots = SliceSamplerProcessor::numSlots, numLanes = SliceSamplerProcessor::numLanes;
+
+    bool anyLoaded = false;
+    for (int s = 0; s < numSlots; ++s) anyLoaded = anyLoaded || proc.isSlotLoaded (s);
+    if (! anyLoaded)
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Nothing to arrange",
+                                                "Load at least one sample first.");
+        return;
+    }
+
+    const int steps = proc.getNumSteps();
+    Params p;
+    p.steps = steps;
+    p.hits = (int) hitsSlider.getValue();
+    p.rotation = (int) rotSlider.getValue();
+    p.variation = (float) varSlider.getValue();
+    p.seed = (unsigned) seedSlider.getValue();
+    p.preset = juce::jmax (0, presetBox.getSelectedItemIndex());
+
+    const auto alg = (Algorithm) juce::jmax (0, algoBox.getSelectedItemIndex());
+    const auto ord = (Order) juce::jmax (0, orderBox.getSelectedItemIndex());
+    const int poolMode = poolBox.getSelectedItemIndex();
+    const bool allLanes = targetBox.getSelectedItemIndex() == 1;
+    const int active = proc.getActiveSlot();
+
+    std::vector<Slice> slices[SliceSamplerProcessor::numSlots];
+    for (int s = 0; s < numSlots; ++s) slices[s] = proc.getSlices (s);
+
+    std::vector<int> lanes;
+    if (allLanes) for (int l = 0; l < numLanes; ++l) lanes.push_back (l);
+    else          lanes.push_back (grid.getSelectedLane());
+
+    auto g = proc.getGrid();
+    for (int lane : lanes)
+    {
+        for (auto& c : g[(size_t) lane]) c = Cell();
+
+        const auto L = generateLane (alg, p, lane, allLanes);
+        std::vector<int> hitSteps;
+        for (int s = 0; s < steps; ++s) if (L.hit[(size_t) s]) hitSteps.push_back (s);
+
+        std::vector<PoolItem> pool;
+        auto addSlot = [&] (int slot)
+        {
+            const double len = (double) juce::jmax (1, proc.getSample (slot).getNumSamples());
+            for (size_t i = 0; i < slices[slot].size(); ++i)
+                pool.push_back ({ slot, (int) i, (double) slices[slot][i].start / len });
+        };
+
+        if (poolMode == 0)       addSlot (active);
+        else if (poolMode == 1)  { for (int s = 0; s < numSlots; ++s) if (proc.isSlotLoaded (s)) addSlot (s); }
+        else                     addSlot (proc.isSlotLoaded (lane) ? lane : active);
+
+        if (pool.empty()) continue;
+
+        const auto picks = pickPool (ord, hitSteps, pool, steps, p.seed + (unsigned) lane * 977u);
+        for (size_t k = 0; k < hitSteps.size(); ++k)
+        {
+            if (picks[k] < 0) continue;
+            const auto& it = pool[(size_t) picks[k]];
+            Cell c;
+            c.slot = it.slot;
+            c.sliceId = slices[it.slot][(size_t) it.slice].id;
+            c.vel = L.vel[(size_t) hitSteps[k]];
+            g[(size_t) lane][(size_t) hitSteps[k]] = c;
+        }
+    }
+    proc.setGrid (g);
+}
+
+void SliceSamplerEditor::clearLane()
+{
+    auto g = proc.getGrid();
+    for (auto& c : g[(size_t) grid.getSelectedLane()]) c = Cell();
+    proc.setGrid (g);
+}
+
+void SliceSamplerEditor::clearGrid()
+{
+    proc.setGrid (SliceSamplerProcessor::Grid {});
+}
+
+//==============================================================================
+// Timer / info
+//==============================================================================
+void SliceSamplerEditor::updateInfoLabel()
+{
+    juce::String text = "No slice selected";
+    const auto sl = proc.getSlices();
+    const int sel = proc.getSelected();
+
+    if (sel >= 0 && sel < (int) sl.size())
+    {
+        const auto& s = sl[(size_t) sel];
+        const double secs = (s.end - s.start) / juce::jmax (1.0, proc.getFileSampleRate());
+        text = "#" + juce::String (sel + 1) + " of " + juce::String ((int) sl.size()) + "   ";
+        if (proc.isPitchedMode()) text += "pitched from " + look::noteName (proc.getRootNote());
+        else                      text += s.key >= 0 ? "key " + look::noteName (s.key) : juce::String ("no key");
+        text += "   " + juce::String (secs, 3) + " s";
+    }
+    if (text != lastInfo) { lastInfo = text; sliceInfo.setText (text, juce::dontSendNotification); }
+}
+
+void SliceSamplerEditor::timerCallback()
+{
+    const int learned = learnedNote.exchange (-1);
+    if (learned >= 0 && learning.load()) finishLearn (learned);
+
+    const int active = proc.getActiveSlot();
+    if (active != lastSlot)
+    {
+        lastSlot = active;
+        bindSamplePitch();
+    }
+
+    for (int i = 0; i < SliceSamplerProcessor::numSlots; ++i)
+    {
+        const auto text = look::slotLetter (i) + "   " + (proc.isSlotLoaded (i) ? proc.getSlotName (i) : juce::String ("(empty)"));
+        if (slotButtons[i].getButtonText() != text) slotButtons[i].setButtonText (text);
+        if (slotButtons[i].getToggleState() != (i == active))
+            slotButtons[i].setToggleState (i == active, juce::dontSendNotification);
+    }
+
+    const int n = proc.getNumSlices();
+    const juce::String label = proc.isSlotLoaded (active)
+        ? look::slotLetter (active) + ":  " + proc.getLoadedFile().getFileName() + "   -   "
+              + juce::String (n) + (n == 1 ? " slice" : " slices")
+        : "Sample " + look::slotLetter (active) + " is empty";
+    if (label != lastFileLabel) { lastFileLabel = label; fileLabel.setText (label, juce::dontSendNotification); }
+
+    updateInfoLabel();
+
+    // keep the slice-pitch knob in step with the selected slice
+    const auto sl = proc.getSlices();
+    const int sel = proc.getSelected();
+    const bool valid = sel >= 0 && sel < (int) sl.size();
+    slicePitchKnob.setEnabled (valid);
+    if (! slicePitchKnob.isMouseButtonDown() && ! slicePitchKnob.hasKeyboardFocus (true))
+        slicePitchKnob.setValue (valid ? (double) sl[(size_t) sel].pitch : 0.0, juce::dontSendNotification);
+
+    keyboard.repaint();   // the key map can change without anything else changing
+}
+
+//==============================================================================
+// Files
+//==============================================================================
+void SliceSamplerEditor::loadFile (const juce::File& f)
+{
+    if (! proc.loadFile (f))
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Couldn't load file",
+                                                "Unsupported or unreadable file:\n" + f.getFullPathName());
+}
+
+void SliceSamplerEditor::chooseAndLoad()
+{
+    chooser = std::make_unique<juce::FileChooser> ("Choose an audio file for sample " + look::slotLetter (proc.getActiveSlot()),
+        juce::File::getSpecialLocation (juce::File::userMusicDirectory), "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3");
+
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+        [this] (const juce::FileChooser& fc)
+        {
+            const auto f = fc.getResult();
+            if (f.existsAsFile()) loadFile (f);
+        });
+}
+
+void SliceSamplerEditor::chooseAndExport()
+{
+    if (proc.getSample().getNumSamples() == 0) return;
+
+    chooser = std::make_unique<juce::FileChooser> ("Choose a folder for the slices",
+        juce::File::getSpecialLocation (juce::File::userDocumentsDirectory), "*");
+
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+        [this] (const juce::FileChooser& fc)
+        {
+            const auto dir = fc.getResult();
+            if (! dir.isDirectory()) return;
+            const int count = proc.exportSlices (dir);
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Export",
+                "Wrote " + juce::String (count) + " slice(s) to:\n" + dir.getFullPathName());
+        });
+}
