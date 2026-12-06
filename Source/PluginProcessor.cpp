@@ -5,7 +5,8 @@
 
 namespace
 {
-    constexpr float kDivisionsPerBeat[] = { 0.25f, 0.5f, 1.f, 2.f, 4.f }; // bar, 1/2, 1/4, 1/8, 1/16
+    constexpr float  kDivisionsPerBeat[] = { 0.25f, 0.5f, 1.f, 2.f, 4.f }; // bar, 1/2, 1/4, 1/8, 1/16
+    constexpr double kStepsPerBeat[]     = { 1.0, 2.0, 4.0, 8.0 };         // grid rate: 1/4, 1/8, 1/16, 1/32
 }
 
 //==============================================================================
@@ -34,6 +35,21 @@ juce::AudioProcessorValueTreeState::ParameterLayout SliceSamplerProcessor::creat
            StringArray { "Chop", "Pitched" }, 0));
     l.add (std::make_unique<AudioParameterInt> (ParameterID { "rootNote", 1 }, "Root note", 0, 127, 60));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "loop", 1 }, "Loop (pitched)", false));
+
+    for (int i = 0; i < numSlots; ++i)
+        l.add (std::make_unique<AudioParameterFloat> (ParameterID { "pitch" + String (i), 1 },
+               "Sample pitch " + String::charToString ((juce_wchar) ('A' + i)),
+               NormalisableRange<float> (-24.f, 24.f, 0.01f), 0.f));
+
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "gridOn", 1 }, "Grid on", true));
+    l.add (std::make_unique<AudioParameterInt> (ParameterID { "steps", 1 }, "Grid steps", 1, maxSteps, 16));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "rate", 1 }, "Grid rate",
+           StringArray { "1/4", "1/8", "1/16", "1/32" }, 2));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "swing", 1 }, "Swing",
+           NormalisableRange<float> (0.f, 1.f, 0.001f), 0.f));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "seqTempo", 1 }, "Internal tempo",
+           NormalisableRange<float> (40.f, 300.f, 0.01f), 120.f));
+    l.add (std::make_unique<AudioParameterBool> (ParameterID { "laneChoke", 1 }, "Lane choke", true));
     return l;
 }
 
@@ -42,7 +58,6 @@ SliceSamplerProcessor::SliceSamplerProcessor()
       apvts (*this, nullptr, "STATE", createLayout())
 {
     formatManager.registerBasicFormats();
-    for (auto& a : noteSlice) a.store (-1);
 
     pGain      = apvts.getRawParameterValue ("gain");
     pAttack    = apvts.getRawParameterValue ("attack");
@@ -56,6 +71,14 @@ SliceSamplerProcessor::SliceSamplerProcessor()
     pPlayMode  = apvts.getRawParameterValue ("playMode");
     pRoot      = apvts.getRawParameterValue ("rootNote");
     pLoop      = apvts.getRawParameterValue ("loop");
+    pSwing     = apvts.getRawParameterValue ("swing");
+    pSteps     = apvts.getRawParameterValue ("steps");
+    pRate      = apvts.getRawParameterValue ("rate");
+    pSeqTempo  = apvts.getRawParameterValue ("seqTempo");
+    pGridOn    = apvts.getRawParameterValue ("gridOn");
+    pLaneChoke = apvts.getRawParameterValue ("laneChoke");
+    for (int i = 0; i < numSlots; ++i)
+        pSamplePitch[i] = apvts.getRawParameterValue ("pitch" + juce::String (i));
 }
 
 void SliceSamplerProcessor::prepareToPlay (double sr, int)
@@ -88,13 +111,13 @@ void SliceSamplerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     buffer.clear();
 
     const juce::ScopedTryLock lock (dataLock);
-    if (! lock.isLocked() || sample.getNumSamples() == 0)
+    if (! lock.isLocked())
     {
         activeMaskLo = 0; activeMaskHi = 0;
         return;
     }
 
-    // Auditions coming from the waveform (note numbers >= 128 are reserved for these)
+    // Auditions coming from the UI
     while (previewFifo.getNumReady() > 0)
     {
         int s1, n1, s2, n2;
@@ -102,29 +125,124 @@ void SliceSamplerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
         const PreviewEvent ev = n1 > 0 ? previewBuf[s1] : previewBuf[s2];
         previewFifo.finishedRead (n1 + n2);
 
-        if (ev.slice < 0 || ev.slice >= (int) slices.size()) continue;
-        if (ev.on) startVoice (ev.slice, 128 + ev.slice, 0.8f, 1.0);
-        else       releaseNote (128 + ev.slice);
+        if (ev.slot < 0 || ev.slot >= numSlots) continue;
+        auto& sd = slots[(size_t) ev.slot];
+        if (ev.slice < 0 || ev.slice >= (int) sd.slices.size()) continue;
+
+        const int note = 1000 + ev.slot * 128 + ev.slice;
+        if (ev.on)
+            startVoice (ev.slot, ev.slice, note, 0.8f,
+                        sd.slices[(size_t) ev.slice].pitch + pSamplePitch[ev.slot]->load() + (float) ev.semis, -1);
+        else
+            releaseNote (note);
     }
 
-    int cursor = 0;
+    SeqEvent seqEvents[maxSeqEvents];
+    int seqCount = 0;
+    computeSequencerEvents (n, seqEvents, seqCount);
+
+    int cursor = 0, seqIdx = 0;
+    auto flushSeq = [&] (int upTo)
+    {
+        while (seqIdx < seqCount && seqEvents[seqIdx].offset <= upTo)
+        {
+            const auto ev = seqEvents[seqIdx++];
+            const int off = juce::jmax (cursor, ev.offset);
+            renderVoices (buffer, cursor, off - cursor);
+            cursor = off;
+            triggerCell (ev.lane, grid[(size_t) ev.lane][(size_t) ev.step]);
+        }
+    };
+
     for (const auto meta : midi)
     {
         const int pos = juce::jlimit (cursor, n, meta.samplePosition);
+        flushSeq (pos);
         renderVoices (buffer, cursor, pos - cursor);
         cursor = pos;
         handleMidi (meta.getMessage());
     }
+    flushSeq (n);
     renderVoices (buffer, cursor, n - cursor);
 
+    // which slices of the visible sample are sounding (for the waveform highlight)
     juce::uint64 lo = 0, hi = 0;
+    const int as = activeSlot.load();
     for (auto& v : voices)
     {
-        if (! v.active || v.slice < 0) continue;
+        if (! v.active || v.slice < 0 || v.slot != as) continue;
         if (v.slice < 64) lo |= (juce::uint64) 1 << v.slice;
         else              hi |= (juce::uint64) 1 << (v.slice - 64);
     }
     activeMaskLo = lo; activeMaskHi = hi;
+}
+
+void SliceSamplerProcessor::computeSequencerEvents (int n, SeqEvent* out, int& count)
+{
+    count = 0;
+    bool running = false, followingHost = false;
+    double ppq0 = 0.0, bpm = pSeqTempo->load();
+
+    if (pGridOn->load() > 0.5f)
+    {
+        // The host wins whenever its transport is rolling...
+        if (auto* ph = getPlayHead())
+        {
+            const auto pos = ph->getPosition();
+            if (pos.hasValue() && pos->getIsPlaying())
+            {
+                const auto ppq = pos->getPpqPosition();
+                if (ppq.hasValue())
+                {
+                    running = true; followingHost = true;
+                    ppq0 = *ppq;
+                    const auto b = pos->getBpm();
+                    if (b.hasValue()) bpm = *b;
+                }
+            }
+        }
+        // ...otherwise the plugin's own Play button drives the grid.
+        if (! running && internalRun.load())
+        {
+            if (! internalActive) { internalActive = true; internalPpq = 0.0; }
+            running = true;
+            ppq0 = internalPpq;
+        }
+    }
+
+    if (! running || followingHost) internalActive = false;
+    if (! running || bpm < 1.0)
+    {
+        playStep = -1;
+        return;
+    }
+
+    const double ppqPerSample = bpm / 60.0 / hostSampleRate;
+    const double ppq1 = ppq0 + n * ppqPerSample;
+    const double spb = kStepsPerBeat[juce::jlimit (0, 3, (int) pRate->load())];
+    const double swing = pSwing->load() * 0.5;      // odd steps are pushed late by up to half a step
+    const int len = getNumSteps();
+
+    const long long sFirst = (long long) std::floor (ppq0 * spb) - 1;
+    const long long sLast  = (long long) std::floor (ppq1 * spb) + 1;
+
+    for (long long s = sFirst; s <= sLast && count + numLanes <= maxSeqEvents; ++s)
+    {
+        const double t = ((double) s + ((s & 1) ? swing : 0.0)) / spb;
+        if (t < ppq0 || t >= ppq1) continue;
+
+        const int step = (int) (((s % len) + len) % len);
+        const int offset = juce::jlimit (0, juce::jmax (0, n - 1), (int) ((t - ppq0) / ppqPerSample));
+
+        for (int lane = 0; lane < numLanes; ++lane)
+            if (grid[(size_t) lane][(size_t) step].filled())
+                out[count++] = { offset, lane, step };
+    }
+
+    const long long sNow = (long long) std::floor (ppq0 * spb);
+    playStep = (int) (((sNow % len) + len) % len);
+
+    if (! followingHost) internalPpq += n * ppqPerSample;
 }
 
 void SliceSamplerProcessor::handleMidi (const juce::MidiMessage& m)
@@ -132,20 +250,24 @@ void SliceSamplerProcessor::handleMidi (const juce::MidiMessage& m)
     if (m.isNoteOn())
     {
         const int note = m.getNoteNumber();
+        const int as = activeSlot.load();
+        auto& sd = slots[(size_t) as];
 
         if (isPitchedMode())
         {
-            // The selected slice is played chromatically; the root note plays it at original pitch.
-            int idx = selected.load();
-            if (idx < 0 || idx >= (int) slices.size()) idx = slices.empty() ? -1 : 0;
+            // The selected slice of the active sample is played chromatically around the root note.
+            int idx = sd.selected.load();
+            if (idx < 0 || idx >= (int) sd.slices.size()) idx = sd.slices.empty() ? -1 : 0;
             if (idx >= 0)
-                startVoice (idx, note, m.getFloatVelocity(), std::pow (2.0, (note - getRootNote()) / 12.0));
+                startVoice (as, idx, note, m.getFloatVelocity(),
+                            sd.slices[(size_t) idx].pitch + pSamplePitch[as]->load() + (float) (note - getRootNote()), -1);
         }
         else
         {
-            const int idx = noteSlice[(size_t) note].load();
-            if (idx >= 0 && idx < (int) slices.size())
-                startVoice (idx, note, m.getFloatVelocity(), 1.0);
+            const int idx = sd.noteSlice[(size_t) note].load();
+            if (idx >= 0 && idx < (int) sd.slices.size())
+                startVoice (as, idx, note, m.getFloatVelocity(),
+                            sd.slices[(size_t) idx].pitch + pSamplePitch[as]->load(), -1);
         }
     }
     else if (m.isNoteOff())
@@ -169,29 +291,43 @@ void SliceSamplerProcessor::releaseNote (int note)
         }
 }
 
-void SliceSamplerProcessor::startVoice (int slice, int note, float vel, double ratio)
+void SliceSamplerProcessor::startVoice (int slot, int sliceIdx, int note, float vel, float semis, int lane)
 {
-    const auto& s = slices[(size_t) slice];
+    auto& sd = slots[(size_t) slot];
+    if (sd.buffer.getNumSamples() == 0 || sliceIdx < 0 || sliceIdx >= (int) sd.slices.size()) return;
+
+    const auto& s = sd.slices[(size_t) sliceIdx];
     if (s.end - s.start < 2) return;
 
-    if (pChoke->load() > 0.5f)
+    const float fastRelease = 1.0f / (float) (0.004 * hostSampleRate);
+    if (lane < 0 && pChoke->load() > 0.5f)
         for (auto& v : voices)
-            if (v.active && ! v.releasing)
-            {
-                v.releasing = true;
-                v.relStep = 1.0f / (float) (0.004 * hostSampleRate);
-            }
+            if (v.active && ! v.releasing && v.lane < 0) { v.releasing = true; v.relStep = fastRelease; }
+    if (lane >= 0 && pLaneChoke->load() > 0.5f)
+        for (auto& v : voices)
+            if (v.active && ! v.releasing && v.lane == lane) { v.releasing = true; v.relStep = fastRelease; }
 
     Voice* target = nullptr;
     for (auto& v : voices) if (! v.active) { target = &v; break; }
     if (target == nullptr) { target = &voices[stealIndex]; stealIndex = (stealIndex + 1) % maxVoices; }
 
     target->active = true;   target->releasing = false;
-    target->note = note;     target->slice = slice;
-    target->start = s.start; target->end = s.end; target->pos = s.start;
-    target->ratio = juce::jlimit (1.0 / 32.0, 32.0, ratio);
-    target->loop = isPitchedMode() && pLoop->load() > 0.5f;
-    target->vel = vel;       target->env = 0.f;   target->relStep = 0.f;
+    target->note = note;     target->slot = slot;  target->slice = sliceIdx;  target->lane = lane;
+    target->start = s.start; target->end = s.end;  target->pos = s.start;
+    target->ratio = juce::jlimit (1.0 / 64.0, 64.0, std::pow (2.0, (double) semis / 12.0));
+    target->loop = lane < 0 && isPitchedMode() && pLoop->load() > 0.5f;
+    target->vel = vel;       target->env = 0.f;    target->relStep = 0.f;
+}
+
+void SliceSamplerProcessor::triggerCell (int lane, const Cell& c)
+{
+    if (! c.filled() || c.slot >= numSlots) return;
+    const int idx = findSliceById (c.slot, c.sliceId);
+    if (idx < 0) return;
+
+    startVoice (c.slot, idx, -1, c.vel,
+                slots[(size_t) c.slot].slices[(size_t) idx].pitch + pSamplePitch[c.slot]->load() + (float) c.semis,
+                lane);
 }
 
 void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int start, int num)
@@ -200,11 +336,7 @@ void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int sta
 
     const float gain    = juce::Decibels::decibelsToGain (pGain->load());
     const float atkStep = 1.0f / (float) juce::jmax (1.0, pAttack->load() * 0.001 * hostSampleRate);
-    const double base   = fileSampleRate / hostSampleRate;
-    const int total     = sample.getNumSamples();
 
-    const float* sL = sample.getReadPointer (0);
-    const float* sR = sample.getReadPointer (1);
     float* oL = out.getWritePointer (0, start);
     float* oR = out.getNumChannels() > 1 ? out.getWritePointer (1, start) : nullptr;
 
@@ -212,8 +344,14 @@ void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int sta
     {
         if (! v.active) continue;
 
-        const double inc = base * v.ratio;
-        const float fadeLen = (float) (48.0 * inc);   // tiny fade at the slice end to avoid clicks
+        auto& sd = slots[(size_t) v.slot];
+        const int total = sd.buffer.getNumSamples();
+        if (total == 0) { v.active = false; continue; }
+
+        const float* sL = sd.buffer.getReadPointer (0);
+        const float* sR = sd.buffer.getReadPointer (1);
+        const double inc = (sd.sampleRate / hostSampleRate) * v.ratio;
+        const float fadeLen = (float) (48.0 * inc);    // tiny fade at the slice end to avoid clicks
 
         for (int i = 0; i < num; ++i)
         {
@@ -235,7 +373,7 @@ void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int sta
             else if (v.env < 1.f)
                 v.env = juce::jmin (1.f, v.env + atkStep);
 
-            const int   i0 = (int) v.pos;
+            const int   i0 = juce::jmin ((int) v.pos, total - 1);
             const int   i1 = juce::jmin (i0 + 1, total - 1);
             const float f  = (float) (v.pos - i0);
             const float l  = sL[i0] + f * (sL[i1] - sL[i0]);
@@ -253,10 +391,18 @@ void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int sta
 }
 
 //==============================================================================
-// Loading
+// Sample slots
 //==============================================================================
-bool SliceSamplerProcessor::loadFile (const juce::File& file)
+void SliceSamplerProcessor::setActiveSlot (int slot)
 {
+    activeSlot = juce::jlimit (0, numSlots - 1, slot);
+    ++sliceVersion;
+}
+
+bool SliceSamplerProcessor::loadFileIntoSlot (int slot, const juce::File& file)
+{
+    if (slot < 0 || slot >= numSlots) return false;
+
     std::unique_ptr<juce::AudioFormatReader> reader (formatManager.createReaderFor (file));
     if (reader == nullptr || reader->lengthInSamples <= 0 || reader->lengthInSamples > 0x3fffffff)
         return false;
@@ -270,66 +416,134 @@ bool SliceSamplerProcessor::loadFile (const juce::File& file)
 
     {
         const juce::ScopedLock sl (dataLock);
-        sample = std::move (tmp);
-        fileSampleRate = reader->sampleRate;
-        loadedFile = file;
+        auto& sd = slots[(size_t) slot];
+        sd.buffer = std::move (tmp);
+        sd.sampleRate = reader->sampleRate;
+        sd.file = file;
+        sd.slices.clear();
+        sd.selected = 0;
         for (auto& v : voices) v.active = false;
-        slices.clear();
-        selected = 0;
-        commitLocked();
+        commitLocked (slot);          // also removes this sample's old cells from the grid
     }
 
     ++loadCounter;
-    sliceByTransients();   // sensible starting point
+    sliceByTransientsFor (slot);
     return true;
+}
+
+void SliceSamplerProcessor::unloadSlot (int slot)
+{
+    if (slot < 0 || slot >= numSlots) return;
+    {
+        const juce::ScopedLock sl (dataLock);
+        auto& sd = slots[(size_t) slot];
+        for (auto& v : voices) v.active = false;
+        sd.buffer.setSize (0, 0);
+        sd.file = juce::File();
+        sd.slices.clear();
+        sd.selected = 0;
+        commitLocked (slot);
+    }
+    ++loadCounter;
 }
 
 //==============================================================================
 // Slices
 //==============================================================================
-void SliceSamplerProcessor::commitLocked()
+int SliceSamplerProcessor::findSliceById (int slot, int id) const
 {
-    numSlices = (int) slices.size();
-    selected = juce::jlimit (-1, (int) slices.size() - 1, selected.load());
-    for (auto& a : noteSlice) a.store (-1);
-    for (size_t i = 0; i < slices.size(); ++i)
-        if (slices[i].key >= 0 && slices[i].key <= 127)
-            noteSlice[(size_t) slices[i].key].store ((int) i);
+    const auto& sl = slots[(size_t) slot].slices;
+    for (size_t i = 0; i < sl.size(); ++i)
+        if (sl[i].id == id) return (int) i;
+    return -1;
+}
+
+void SliceSamplerProcessor::pruneGridLocked()
+{
+    bool changed = false;
+    for (auto& lane : grid)
+        for (auto& c : lane)
+            if (c.filled() && (c.slot >= numSlots
+                               || slots[(size_t) c.slot].buffer.getNumSamples() == 0
+                               || findSliceById (c.slot, c.sliceId) < 0))
+            {
+                c = Cell();
+                changed = true;
+            }
+    if (changed) ++gridVersion;
+}
+
+void SliceSamplerProcessor::commitLocked (int slot)
+{
+    auto& sd = slots[(size_t) slot];
+    sd.numSlices = (int) sd.slices.size();
+    sd.selected = juce::jlimit (-1, (int) sd.slices.size() - 1, sd.selected.load());
+
+    for (auto& a : sd.noteSlice) a.store (-1);
+    for (size_t i = 0; i < sd.slices.size(); ++i)
+        if (sd.slices[i].key >= 0 && sd.slices[i].key <= 127)
+            sd.noteSlice[(size_t) sd.slices[i].key].store ((int) i);
+
+    pruneGridLocked();
     ++sliceVersion;
 }
 
-std::vector<SliceSamplerProcessor::Slice> SliceSamplerProcessor::getSlices() const
+std::vector<SliceSamplerProcessor::Slice> SliceSamplerProcessor::getSlices (int slot) const
 {
     const juce::ScopedLock sl (dataLock);
-    return slices;
+    return slots[(size_t) juce::jlimit (0, numSlots - 1, slot)].slices;
 }
 
 void SliceSamplerProcessor::commitSlices (std::vector<Slice> s)
 {
-    const int n = sample.getNumSamples();
+    commitSlicesFor (activeSlot.load(), std::move (s));
+}
+
+void SliceSamplerProcessor::commitSlicesFor (int slot, std::vector<Slice> s)
+{
+    auto& sd = slots[(size_t) slot];
+    const int n = sd.buffer.getNumSamples();
     if (n < minSliceSamples) return;
 
+    const juce::ScopedLock lock (dataLock);
+
     std::vector<Slice> out;
-    std::array<bool, 128> used {};
+    std::array<bool, 128> usedKey {};
+    std::vector<int> usedId;
     for (auto sl : s)
     {
         if ((int) out.size() >= maxSlices) break;
         sl.start = juce::jlimit (0, n - minSliceSamples, sl.start);
         sl.end   = juce::jlimit (sl.start + minSliceSamples, n, sl.end);
         if (sl.end - sl.start < minSliceSamples) continue;
-        if (sl.key < 0 || sl.key > 127 || used[(size_t) sl.key]) sl.key = -1;
-        else used[(size_t) sl.key] = true;
+
+        if (sl.key < 0 || sl.key > 127 || usedKey[(size_t) sl.key]) sl.key = -1;
+        else usedKey[(size_t) sl.key] = true;
+
+        sl.pitch = juce::jlimit (-48.f, 48.f, sl.pitch);
+
+        if (sl.id < 0 || std::find (usedId.begin(), usedId.end(), sl.id) != usedId.end())
+            sl.id = sd.nextId++;
+        else
+            sd.nextId = juce::jmax (sd.nextId, sl.id + 1);
+        usedId.push_back (sl.id);
+
         out.push_back (sl);
     }
 
-    const juce::ScopedLock lock (dataLock);
-    slices = std::move (out);
-    commitLocked();
+    sd.slices = std::move (out);
+    commitLocked (slot);
 }
 
 void SliceSamplerProcessor::setSlicesFromPoints (std::vector<int> pts)
 {
-    const int n = sample.getNumSamples();
+    setSlicesFromPointsFor (activeSlot.load(), std::move (pts));
+}
+
+void SliceSamplerProcessor::setSlicesFromPointsFor (int slot, std::vector<int> pts)
+{
+    auto& sd = slots[(size_t) slot];
+    const int n = sd.buffer.getNumSamples();
     if (n < minSliceSamples) return;
 
     pts.push_back (0);
@@ -346,6 +560,8 @@ void SliceSamplerProcessor::setSlicesFromPoints (std::vector<int> pts)
     }
 
     const int base = getStartNote();
+    const juce::ScopedLock lock (dataLock);
+
     std::vector<Slice> out;
     for (size_t i = 0; i < clean.size(); ++i)
     {
@@ -354,28 +570,38 @@ void SliceSamplerProcessor::setSlicesFromPoints (std::vector<int> pts)
         s.end   = (i + 1 < clean.size()) ? clean[i + 1] : n;
         const int k = base + (int) i;
         s.key = k <= 127 ? k : -1;
+        s.id = sd.nextId++;
         out.push_back (s);
     }
 
-    const juce::ScopedLock lock (dataLock);
-    slices = std::move (out);
-    selected = 0;
-    commitLocked();
+    sd.slices = std::move (out);
+    sd.selected = 0;
+    commitLocked (slot);
 }
 
 void SliceSamplerProcessor::setSelected (int index)
 {
-    selected = juce::jlimit (-1, numSlices.load() - 1, index);
+    auto& sd = slots[(size_t) activeSlot.load()];
+    sd.selected = juce::jlimit (-1, sd.numSlices.load() - 1, index);
+}
+
+void SliceSamplerProcessor::setSlicePitch (int index, float semitones)
+{
+    const juce::ScopedLock lock (dataLock);
+    auto& sd = slots[(size_t) activeSlot.load()];
+    if (index < 0 || index >= (int) sd.slices.size()) return;
+    sd.slices[(size_t) index].pitch = juce::jlimit (-48.f, 48.f, semitones);
 }
 
 //==============================================================================
-// Key assignment
+// Key assignment (active slot)
 //==============================================================================
 int SliceSamplerProcessor::nextFreeKey() const
 {
     const juce::ScopedLock lock (dataLock);
     std::array<bool, 128> used {};
-    for (auto& s : slices) if (s.key >= 0) used[(size_t) s.key] = true;
+    for (auto& s : slots[(size_t) activeSlot.load()].slices)
+        if (s.key >= 0) used[(size_t) s.key] = true;
 
     const int base = juce::jlimit (0, 127, getStartNote());
     for (int k = base; k < 128; ++k) if (! used[(size_t) k]) return k;
@@ -387,84 +613,96 @@ void SliceSamplerProcessor::assignKey (int idx, int note)
 {
     if (note < 0 || note > 127) return;
     const juce::ScopedLock lock (dataLock);
-    if (idx < 0 || idx >= (int) slices.size()) return;
+    const int as = activeSlot.load();
+    auto& sl = slots[(size_t) as].slices;
+    if (idx < 0 || idx >= (int) sl.size()) return;
 
-    const int oldKey = slices[(size_t) idx].key;
-    for (size_t i = 0; i < slices.size(); ++i)
-        if ((int) i != idx && slices[i].key == note)
-            slices[i].key = oldKey;           // swap: the other slice takes our previous key
+    const int oldKey = sl[(size_t) idx].key;
+    for (size_t i = 0; i < sl.size(); ++i)
+        if ((int) i != idx && sl[i].key == note)
+            sl[i].key = oldKey;                  // swap: the other slice takes our previous key
 
-    slices[(size_t) idx].key = note;
-    commitLocked();
+    sl[(size_t) idx].key = note;
+    commitLocked (as);
 }
 
 void SliceSamplerProcessor::unassignKey (int idx)
 {
     const juce::ScopedLock lock (dataLock);
-    if (idx < 0 || idx >= (int) slices.size()) return;
-    slices[(size_t) idx].key = -1;
-    commitLocked();
+    const int as = activeSlot.load();
+    auto& sl = slots[(size_t) as].slices;
+    if (idx < 0 || idx >= (int) sl.size()) return;
+    sl[(size_t) idx].key = -1;
+    commitLocked (as);
 }
 
 void SliceSamplerProcessor::resetKeys()
 {
     const int base = getStartNote();
     const juce::ScopedLock lock (dataLock);
-    for (size_t i = 0; i < slices.size(); ++i)
+    const int as = activeSlot.load();
+    auto& sl = slots[(size_t) as].slices;
+    for (size_t i = 0; i < sl.size(); ++i)
     {
         const int k = base + (int) i;
-        slices[i].key = k <= 127 ? k : -1;
+        sl[i].key = k <= 127 ? k : -1;
     }
-    commitLocked();
+    commitLocked (as);
 }
 
 void SliceSamplerProcessor::shiftKeys (int delta)
 {
     const juce::ScopedLock lock (dataLock);
+    const int as = activeSlot.load();
+    auto& sl = slots[(size_t) as].slices;
+
     int mn = 128, mx = -1;
-    for (auto& s : slices) if (s.key >= 0) { mn = juce::jmin (mn, s.key); mx = juce::jmax (mx, s.key); }
+    for (auto& s : sl) if (s.key >= 0) { mn = juce::jmin (mn, s.key); mx = juce::jmax (mx, s.key); }
     if (mx < 0) return;
 
     delta = juce::jlimit (-mn, 127 - mx, delta);
     if (delta == 0) return;
-    for (auto& s : slices) if (s.key >= 0) s.key += delta;
-    commitLocked();
+    for (auto& s : sl) if (s.key >= 0) s.key += delta;
+    commitLocked (as);
 }
 
-void SliceSamplerProcessor::previewSlice (int slice, bool on)
+void SliceSamplerProcessor::previewSlice (int slot, int slice, int extraSemis, bool on)
 {
     int s1, n1, s2, n2;
     previewFifo.prepareToWrite (1, s1, n1, s2, n2);
-    if (n1 > 0)      previewBuf[s1] = { slice, on };
-    else if (n2 > 0) previewBuf[s2] = { slice, on };
+    if (n1 > 0)      previewBuf[s1] = { slot, slice, extraSemis, on };
+    else if (n2 > 0) previewBuf[s2] = { slot, slice, extraSemis, on };
     previewFifo.finishedWrite (n1 + n2);
 }
 
 //==============================================================================
-// Slicing tools
+// Slicing tools (active slot)
 //==============================================================================
 void SliceSamplerProcessor::sliceByGrid()
 {
-    const int n = sample.getNumSamples();
+    const int as = activeSlot.load();
+    auto& sd = slots[(size_t) as];
+    const int n = sd.buffer.getNumSamples();
     if (n == 0) return;
 
     const double bpm = pBpm->load();
     const int divIdx = juce::jlimit (0, 4, (int) pDivision->load());
-    const double step = fileSampleRate * 60.0 / bpm / (double) kDivisionsPerBeat[divIdx];
+    const double step = sd.sampleRate * 60.0 / bpm / (double) kDivisionsPerBeat[divIdx];
     if (step < minSliceSamples) return;
 
     std::vector<int> pts;
     for (double p = 0.0; p < n && (int) pts.size() < maxSlices; p += step)
         pts.push_back ((int) (p + 0.5));
-    setSlicesFromPoints (std::move (pts));
+    setSlicesFromPointsFor (as, std::move (pts));
 }
 
 double SliceSamplerProcessor::guessBpmFromLength()
 {
-    const int n = sample.getNumSamples();
+    auto& sd = slots[(size_t) activeSlot.load()];
+    const int n = sd.buffer.getNumSamples();
     if (n == 0) return pBpm->load();
 
-    const double seconds = n / fileSampleRate;
+    const double seconds = n / sd.sampleRate;
     double best = 120.0, bestScore = 1e9;
     for (double bars : { 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0 })
     {
@@ -479,14 +717,15 @@ double SliceSamplerProcessor::guessBpmFromLength()
 }
 
 // Short-window log-energy onset detector, then snaps to the quietest sample just before the hit.
-void SliceSamplerProcessor::sliceByTransients()
+void SliceSamplerProcessor::sliceByTransientsFor (int slot)
 {
-    const int n = sample.getNumSamples();
+    auto& sd = slots[(size_t) slot];
+    const int n = sd.buffer.getNumSamples();
     if (n < 4096) return;
 
     constexpr int hop = 256, win = 512;
-    const float* L = sample.getReadPointer (0);
-    const float* R = sample.getReadPointer (1);
+    const float* L = sd.buffer.getReadPointer (0);
+    const float* R = sd.buffer.getReadPointer (1);
     const int frames = (n - win) / hop;
 
     std::vector<float> e ((size_t) frames), d ((size_t) frames, 0.f);
@@ -508,7 +747,7 @@ void SliceSamplerProcessor::sliceByTransients()
     const float sens   = pSens->load();
     const float thresh = juce::jmap (sens, 0.f, 1.f, 0.6f, 0.08f);   // log10 units
     const float floorL = std::log10 (0.002f);
-    const int minGap   = juce::jmax (1, (int) (0.06 * fileSampleRate / hop));
+    const int minGap   = juce::jmax (1, (int) (0.06 * sd.sampleRate / hop));
 
     std::vector<int> pts;
     int lastF = -minGap;
@@ -532,18 +771,26 @@ void SliceSamplerProcessor::sliceByTransients()
             lastF = f;
         }
     }
-    setSlicesFromPoints (std::move (pts));
+    setSlicesFromPointsFor (slot, std::move (pts));
 }
 
 //==============================================================================
-// Export
+// Export (active slot)
 //==============================================================================
-int SliceSamplerProcessor::exportSlices (const juce::File& folder)
+int SliceSamplerProcessor::exportSlices (const juce::File& parentFolder, juce::File& createdFolder)
 {
-    if (sample.getNumSamples() == 0 || ! folder.isDirectory()) return 0;
+    const int as = activeSlot.load();
+    auto& sd = slots[(size_t) as];
+    if (sd.buffer.getNumSamples() == 0 || ! parentFolder.isDirectory()) return 0;
 
-    const auto sl = getSlices();
-    const auto base = loadedFile.getFileNameWithoutExtension();
+    const auto sl = getSlices (as);
+    const auto base = sd.file.getFileNameWithoutExtension();
+
+    // Every export gets its own folder ("<sample>_slices"); an existing one is never reused or overwritten.
+    const auto folder = parentFolder.getNonexistentChildFile (base + "_slices", {}, true);
+    if (! folder.createDirectory().wasOk()) return 0;
+    createdFolder = folder;
+
     juce::WavAudioFormat wav;
     int written = 0;
 
@@ -563,14 +810,39 @@ int SliceSamplerProcessor::exportSlices (const juce::File& folder)
         if (stream == nullptr) continue;
 
         std::unique_ptr<juce::AudioFormatWriter> writer (
-            wav.createWriterFor (stream.get(), fileSampleRate, 2, 24, {}, 0));
+            wav.createWriterFor (stream.get(), sd.sampleRate, 2, 24, {}, 0));
         if (writer == nullptr) continue;
 
         stream.release();   // writer owns it now
-        writer->writeFromAudioSampleBuffer (sample, s.start, s.end - s.start);
+        writer->writeFromAudioSampleBuffer (sd.buffer, s.start, s.end - s.start);
         ++written;
     }
     return written;
+}
+
+//==============================================================================
+// Grid
+//==============================================================================
+SliceSamplerProcessor::Grid SliceSamplerProcessor::getGrid() const
+{
+    const juce::ScopedLock lock (dataLock);
+    return grid;
+}
+
+void SliceSamplerProcessor::setGrid (const Grid& g)
+{
+    const juce::ScopedLock lock (dataLock);
+    grid = g;
+    pruneGridLocked();
+    ++gridVersion;
+}
+
+void SliceSamplerProcessor::setCell (int lane, int step, const Cell& c)
+{
+    if (lane < 0 || lane >= numLanes || step < 0 || step >= maxSteps) return;
+    const juce::ScopedLock lock (dataLock);
+    grid[(size_t) lane][(size_t) step] = c;
+    ++gridVersion;
 }
 
 //==============================================================================
@@ -580,15 +852,35 @@ void SliceSamplerProcessor::getStateInformation (juce::MemoryBlock& dest)
 {
     auto state = apvts.copyState();
     std::unique_ptr<juce::XmlElement> xml (state.createXml());
+    xml->setAttribute ("activeSlot", activeSlot.load());
 
-    auto* s = xml->createNewChildElement ("SAMPLE");
-    s->setAttribute ("path", loadedFile.getFullPathName());
-    s->setAttribute ("selected", getSelected());
+    for (int i = 0; i < numSlots; ++i)
+    {
+        if (! isSlotLoaded (i)) continue;
 
-    juce::StringArray parts;
-    for (auto& sl : getSlices())
-        parts.add (juce::String (sl.start) + ":" + juce::String (sl.end) + ":" + juce::String (sl.key));
-    s->setAttribute ("slices", parts.joinIntoString (","));
+        auto* e = xml->createNewChildElement ("SLOT");
+        e->setAttribute ("index", i);
+        e->setAttribute ("path", slots[(size_t) i].file.getFullPathName());
+        e->setAttribute ("selected", slots[(size_t) i].selected.load());
+
+        juce::StringArray parts;
+        for (auto& s : getSlices (i))
+            parts.add (juce::String (s.start) + ":" + juce::String (s.end) + ":" + juce::String (s.key)
+                       + ":" + juce::String (s.pitch, 3) + ":" + juce::String (s.id));
+        e->setAttribute ("slices", parts.joinIntoString (","));
+    }
+
+    juce::StringArray cells;
+    const auto g = getGrid();
+    for (int lane = 0; lane < numLanes; ++lane)
+        for (int step = 0; step < maxSteps; ++step)
+        {
+            const auto& c = g[(size_t) lane][(size_t) step];
+            if (c.filled())
+                cells.add (juce::String (lane) + ":" + juce::String (step) + ":" + juce::String (c.slot) + ":"
+                           + juce::String (c.sliceId) + ":" + juce::String (c.semis) + ":" + juce::String (c.vel, 3));
+        }
+    xml->createNewChildElement ("GRID")->setAttribute ("cells", cells.joinIntoString (","));
 
     copyXmlToBinary (*xml, dest);
 }
@@ -598,34 +890,59 @@ void SliceSamplerProcessor::setStateInformation (const void* data, int size)
     std::unique_ptr<juce::XmlElement> xml (getXmlFromBinary (data, size));
     if (xml == nullptr) return;
 
-    if (auto* s = xml->getChildByName ("SAMPLE"))
-    {
-        const juce::File f (s->getStringAttribute ("path"));
-        const auto sliceStr = s->getStringAttribute ("slices");
-        const int sel = s->getIntAttribute ("selected", 0);
-        xml->removeChildElement (s, true);
+    struct SlotState { int index, selected; juce::File file; juce::String slices; };
+    std::vector<SlotState> slotStates;
+    for (auto* e : xml->getChildWithTagNameIterator ("SLOT"))
+        slotStates.push_back ({ e->getIntAttribute ("index", -1), e->getIntAttribute ("selected", 0),
+                                juce::File (e->getStringAttribute ("path")), e->getStringAttribute ("slices") });
 
-        if (f.existsAsFile() && loadFile (f) && sliceStr.isNotEmpty())
-        {
-            std::vector<Slice> v;
-            for (auto& tok : juce::StringArray::fromTokens (sliceStr, ",", ""))
-            {
-                auto p = juce::StringArray::fromTokens (tok, ":", "");
-                if (p.size() == 3)
-                {
-                    Slice sl;
-                    sl.start = p[0].getIntValue();
-                    sl.end   = p[1].getIntValue();
-                    sl.key   = p[2].getIntValue();
-                    v.push_back (sl);
-                }
-            }
-            if (! v.empty()) { commitSlices (std::move (v)); setSelected (sel); }
-        }
-    }
+    juce::String cellStr;
+    if (auto* g = xml->getChildByName ("GRID")) cellStr = g->getStringAttribute ("cells");
+    const int active = xml->getIntAttribute ("activeSlot", 0);
 
+    xml->deleteAllChildElementsWithTagName ("SLOT");
+    xml->deleteAllChildElementsWithTagName ("GRID");
     if (xml->hasTagName (apvts.state.getType()))
         apvts.replaceState (juce::ValueTree::fromXml (*xml));
+
+    for (auto& st : slotStates)
+    {
+        if (st.index < 0 || st.index >= numSlots || ! st.file.existsAsFile()) continue;
+        if (! loadFileIntoSlot (st.index, st.file) || st.slices.isEmpty()) continue;
+
+        std::vector<Slice> v;
+        for (auto& tok : juce::StringArray::fromTokens (st.slices, ",", ""))
+        {
+            auto p = juce::StringArray::fromTokens (tok, ":", "");
+            if (p.size() == 5)
+            {
+                Slice s;
+                s.start = p[0].getIntValue(); s.end = p[1].getIntValue(); s.key = p[2].getIntValue();
+                s.pitch = p[3].getFloatValue(); s.id = p[4].getIntValue();
+                v.push_back (s);
+            }
+        }
+        if (! v.empty())
+        {
+            commitSlicesFor (st.index, std::move (v));
+            slots[(size_t) st.index].selected = juce::jlimit (-1, slots[(size_t) st.index].numSlices.load() - 1, st.selected);
+        }
+    }
+    setActiveSlot (active);
+
+    Grid g {};
+    for (auto& tok : juce::StringArray::fromTokens (cellStr, ",", ""))
+    {
+        auto p = juce::StringArray::fromTokens (tok, ":", "");
+        if (p.size() != 6) continue;
+        const int lane = p[0].getIntValue(), step = p[1].getIntValue();
+        if (lane < 0 || lane >= numLanes || step < 0 || step >= maxSteps) continue;
+        Cell c;
+        c.slot = p[2].getIntValue(); c.sliceId = p[3].getIntValue();
+        c.semis = p[4].getIntValue(); c.vel = p[5].getFloatValue();
+        g[(size_t) lane][(size_t) step] = c;
+    }
+    setGrid (g);
 }
 
 //==============================================================================

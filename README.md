@@ -1,59 +1,73 @@
 # SliceSampler (VST3 / Standalone / AU)
 
-Load a sample, see the waveform, slice it by transients or a beat grid, edit the
-slices, play them from the keyboard (chopped or pitched), and export them as WAVs.
+Load up to four samples, slice them, pitch them, and rearrange the slices from all of them in a
+4-lane step grid - by hand or with rhythm algorithms.
 
 ## Build
-Requires CMake 3.22+ and a C++17 toolchain (Visual Studio 2022, Xcode, or gcc/clang
-+ JUCE's Linux deps). JUCE 7.0.12 is downloaded automatically.
+CMake 3.22+ and a C++17 toolchain. JUCE 7.0.12 is downloaded automatically.
 
     cmake -B build -DCMAKE_BUILD_TYPE=Release
     cmake --build build --config Release
 
-The VST3 is copied to your system plugin folder after the build; a Standalone app
-is also produced under build/SliceSampler_artefacts/ for quick testing.
+No compiler? Upload this folder to a GitHub repo - .github/workflows/build.yml builds the
+Windows + macOS VST3 for you (Actions tab -> download the artifact).
 
-## Slicing
-- Load... or drag an audio file onto the waveform (wav / aiff / flac / ogg / mp3)
-- TRANSIENTS: drag Sensitivity (live re-detect) or press Detect
-- BEAT GRID: set BPM (Auto guesses it from loop length), pick a division, "Slice to grid"
-- Re-slicing resets edits and key assignments. Clear = one slice for the whole file.
+## Samples (A-D)
+Click A / B / C / D to choose the active sample, then Load... (or drop a file on the waveform).
+Everything above the grid (waveform, slicing tools, key map, keyboard) edits the active sample.
+Each sample has its own colour; slices from every sample can be used in the grid.
+Unload empties the active slot (and removes its cells from the grid).
 
-## Play modes
-**Chop** - each slice plays from the key it is assigned to. Keys are tinted on the
-on-screen keyboard (orange = selected slice's key).
-**Pitched** - the selected slice is played chromatically across the whole keyboard.
-The Root note plays it at original pitch; others are resampled up/down (pitch and
-speed change together). Click another slice to switch which one is played.
-Turn on Loop to sustain it while a key is held (Loop forces gate behaviour).
-
-## Editing slices (waveform)
-- Click a slice or its strip: select + audition it. Overlapping slices stack in rows.
-- Drag an edge of the SELECTED slice: trim only that slice (slices may overlap or leave gaps).
-  Hold Shift to also move any edges touching it.
-- Drag an edge of an unselected slice: moves that whole shared boundary.
-- Double-click inside a slice: split it. Double-click in a gap: new slice.
-- Right-click / Cmd-click a shared boundary: merge. On a slice: delete it.
-  (Delete/Backspace or the Delete slice button also delete the selected slice.)
+## Slicing + editing (per sample)
+- TRANSIENTS: Sensitivity (live re-detect while dragging) or Detect. BEAT GRID: BPM / Auto / division / Slice to grid.
+- Re-slicing replaces that sample's slices and removes its cells from the grid.
+- Click a slice: select + audition. Drag an edge of the selected slice: trim just that slice
+  (Shift = move touching edges too). Drag any other edge: moves the shared boundary.
+- Double-click inside a slice: split. Double-click in a gap: new slice.
+- Right-click / Cmd-click on a boundary: merge; on a slice: delete (Delete/Backspace also deletes).
 - Wheel = zoom, Shift+wheel = pan.
+- Grid cells follow the slice, so trimming or re-pitching a slice updates every cell that uses it.
 
-## Assigning keys
-- Select a slice, press Learn key, then press a key (on-screen or MIDI). If that key
-  already had a slice, the two swap keys - that's the quick way to rearrange.
-  In Pitched mode, Learn sets the Root note instead.
-- Unassign removes the key; Reset map re-maps slices in order from Map start.
-- Dragging Map start shifts the whole key map up/down, keeping your layout.
+## Pitch
+- SAMPLE PITCH knob: transposes the whole active sample (-24..+24 st, automatable per sample).
+- SLICE PITCH knob: transposes only the selected slice. Double-click a knob to reset it.
+- Grid cells also have their own +/- semitone offset (mouse wheel over a cell).
+- All three add together. Pitch is resampling, so speed changes with pitch (no time-stretch).
 
-## Other
-- Trigger: One-shot plays the whole slice; Gate stops on note-off (Release applies).
-- Mono choke: a new note cuts the previous ones.
-- Export slices...: 24-bit stereo WAVs using your edited lengths, named
-  name_01_C1.wav (slice number + assigned key).
-- Sample path, slice regions, key map and selection are saved with your DAW project.
+## Playing from the keyboard (active sample)
+Chop: each slice plays from its assigned key (Learn key, Unassign, Reset map, Map start - as before).
+Pitched: the selected slice plays chromatically around the Root note; Loop sustains it while held.
 
-## Building without installing a compiler (GitHub Actions)
-1. Create a free GitHub repo and upload the contents of this folder (including the hidden .github folder).
-2. Open the repo's Actions tab; the "Build plugin" workflow runs on every push (or press "Run workflow").
-3. When it finishes, download the SliceSampler-windows-latest artifact and copy the
-   SliceSampler.vst3 folder into C:\Program Files\Common Files\VST3.
-(The macOS build is unsigned, so macOS may require you to approve it in Privacy & Security.)
+## The grid
+4 lanes x up to 32 steps. Each cell = a slice from any sample + step pitch + velocity.
+- Click empty cell: place the slice currently selected in the waveform.
+- Click filled cell: select it (the waveform jumps to that slice) + audition.
+- Shift-click a filled cell: overwrite it with the selected slice.
+- Drag a cell to another cell: move (Alt/Option-drag: copy).
+- Right-click / Cmd-click: clear. Wheel over a cell: pitch +/-1 st (Shift+wheel: velocity). Up/Down arrows: pitch.
+- Click a lane label to choose the lane the generator writes to.
+- Transport: Play runs the grid on its own clock (Tempo). When your DAW is playing, the grid follows
+  the DAW's tempo and position instead. Steps (1-32), Rate (1/4..1/32), Swing, Lane choke
+  (a new hit cuts the previous one in that lane), Grid on/off.
+
+## Generating patterns
+Choose an algorithm, press Generate (Reroll = new random seed + generate).
+- Euclidean (Bjorklund): spreads N hits as evenly as possible - E(3,8) = tresillo, E(5,8) = cinquillo...
+- Pattern library: fixed timelines - four-on-the-floor, backbeat, offbeat 8ths, tresillo, cinquillo,
+  son / rumba / bossa nova clave, shiko, gahu, soukous.
+- Cellular automaton: Wolfram rules (30, 90, 110, 45, 150, 18) evolved for "Generations" steps.
+  With All lanes, each lane is the next generation, so lanes are related but different.
+- Probability (metric): picks N steps at random, favouring strong beats (or offbeats / flat).
+- Number sequences: Thue-Morse, Fibonacci word, golden-ratio spacing.
+Rotate shifts the pattern; Variation randomly flips a few steps afterwards.
+Which slice goes in each hit is set by Pool (active sample / all samples / lane = sample) and Order
+(in order, reverse, ping-pong, random, random walk, stutter, original position - keeps each slice near where
+it sat in its source loop, taking turns between samples).
+Target "All lanes": lane 1 gets the full pattern, later lanes get thinner, shifted versions.
+Generate replaces the lane(s) it writes to; edit the result by hand afterwards.
+
+## Export
+Export slices... asks for a location, then creates a new folder there named "<sample>_slices" (never reusing an
+existing one - repeats become "<sample>_slices (2)") and writes the active sample's slices into it as 24-bit WAVs (name_03_C1.wav).
+Everything (samples, slices, keys, pitches, grid) is saved with your DAW project; samples are
+stored as file paths, so keep the audio files where they are.
