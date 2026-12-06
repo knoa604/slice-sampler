@@ -4,17 +4,134 @@
 
 WaveformView::WaveformView (SliceSamplerProcessor& p) : proc (p)
 {
+    addAndMakeVisible (scrollbar);
+    scrollbar.addListener (this);
+    scrollbar.setAutoHide (false);
     setWantsKeyboardFocus (true);
     startTimerHz (30);
+}
+
+void WaveformView::resized()
+{
+    scrollbar.setBounds (0, getHeight() - scrollH, getWidth(), scrollH);
+}
+
+//==============================================================================
+// View
+//==============================================================================
+void WaveformView::updateScrollBar()
+{
+    const double n = (double) juce::jmax (1, proc.getSample().getNumSamples());
+    scrollbar.setRangeLimits (0.0, n, juce::dontSendNotification);
+    scrollbar.setCurrentRange (viewStart, viewLen, juce::dontSendNotification);
+}
+
+void WaveformView::scrollBarMoved (juce::ScrollBar*, double newRangeStart)
+{
+    viewStart = newRangeStart;
+    const double n = (double) juce::jmax (1, proc.getSample().getNumSamples());
+    viewStart = juce::jlimit (0.0, juce::jmax (0.0, n - viewLen), viewStart);
+    repaint();
+}
+
+void WaveformView::clampView()
+{
+    const double n = (double) juce::jmax (1, proc.getSample().getNumSamples());
+    viewLen = juce::jlimit (juce::jmin (64.0, n), n, viewLen);
+    viewStart = juce::jlimit (0.0, n - viewLen, viewStart);
+    updateScrollBar();
 }
 
 void WaveformView::zoomFit()
 {
     viewStart = 0.0;
     viewLen = (double) juce::jmax (1, proc.getSample().getNumSamples());
+    updateScrollBar();
     repaint();
 }
 
+void WaveformView::zoomBy (double factor)
+{
+    const double n = (double) proc.getSample().getNumSamples();
+    if (n <= 0.0) return;
+
+    const double centre = viewStart + viewLen * 0.5;
+    viewLen = juce::jlimit (juce::jmin (64.0, n), n, viewLen * factor);
+    viewStart = centre - viewLen * 0.5;
+    clampView();
+    repaint();
+}
+
+void WaveformView::zoomToRange (int a, int b)
+{
+    if (b <= a) return;
+    const double pad = (b - a) * 0.05;
+    viewStart = a - pad;
+    viewLen = (b - a) + 2.0 * pad;
+    clampView();
+    repaint();
+}
+
+void WaveformView::zoomToSelection()
+{
+    int a, b;
+    if (getRange (a, b)) { zoomToRange (a, b); return; }
+
+    const auto sl = proc.getSlices();
+    const int sel = proc.getSelected();
+    if (sel >= 0 && sel < (int) sl.size()) zoomToRange (sl[(size_t) sel].start, sl[(size_t) sel].end);
+}
+
+float  WaveformView::sampleToX (double s) const { return (float) ((s - viewStart) / viewLen * getWidth()); }
+double WaveformView::xToSample (double x) const { return viewStart + x / juce::jmax (1, getWidth()) * viewLen; }
+
+//==============================================================================
+// Range
+//==============================================================================
+bool WaveformView::getRange (int& start, int& end) const
+{
+    if (rangeStart < 0 || rangeEnd - rangeStart < SliceSamplerProcessor::minSliceSamples) return false;
+    start = rangeStart; end = rangeEnd;
+    return true;
+}
+
+void WaveformView::setRange (int start, int end)
+{
+    const int n = proc.getSample().getNumSamples();
+    start = juce::jlimit (0, n, start);
+    end   = juce::jlimit (0, n, end);
+    if (end < start) std::swap (start, end);
+    if (end - start < SliceSamplerProcessor::minSliceSamples) { clearRange(); return; }
+    rangeStart = start; rangeEnd = end;
+    repaint();
+}
+
+void WaveformView::clearRange()
+{
+    rangeStart = rangeEnd = -1;
+    rangeDragging = false;
+    repaint();
+}
+
+void WaveformView::rangeFromSelectedSlice()
+{
+    const auto sl = proc.getSlices();
+    const int sel = proc.getSelected();
+    if (sel >= 0 && sel < (int) sl.size()) setRange (sl[(size_t) sel].start, sl[(size_t) sel].end);
+}
+
+void WaveformView::updateRangeDrag (int x)
+{
+    const int n = proc.getSample().getNumSamples();
+    const int p = juce::jlimit (0, n, (int) xToSample (x));
+    rangeStart = juce::jmin (rangeAnchor, p);
+    rangeEnd   = juce::jmax (rangeAnchor, p);
+    repaint();
+}
+
+//==============================================================================
+// Peaks
+//==============================================================================
 void WaveformView::rebuildPeaks()
 {
     const auto& s = proc.getSample();
@@ -35,7 +152,7 @@ void WaveformView::rebuildPeaks()
     }
 }
 
-void WaveformView::getRange (int a, int b, float& lo, float& hi) const
+void WaveformView::getPeak (int a, int b, float& lo, float& hi) const
 {
     const auto& s = proc.getSample();
     const int n = s.getNumSamples();
@@ -65,16 +182,9 @@ void WaveformView::getRange (int a, int b, float& lo, float& hi) const
     }
 }
 
-void WaveformView::clampView()
-{
-    const double n = (double) juce::jmax (1, proc.getSample().getNumSamples());
-    viewLen = juce::jlimit (juce::jmin (64.0, n), n, viewLen);
-    viewStart = juce::jlimit (0.0, n - viewLen, viewStart);
-}
-
-float  WaveformView::sampleToX (double s) const { return (float) ((s - viewStart) / viewLen * getWidth()); }
-double WaveformView::xToSample (double x) const { return viewStart + x / juce::jmax (1, getWidth()) * viewLen; }
-
+//==============================================================================
+// Slice geometry
+//==============================================================================
 // Stacks overlapping slices into separate strip rows so every region stays visible and clickable.
 std::vector<int> WaveformView::computeLanes (const std::vector<Slice>& sl, int& laneCount)
 {
@@ -99,17 +209,19 @@ std::vector<int> WaveformView::computeLanes (const std::vector<Slice>& sl, int& 
 
 int WaveformView::sliceAtPoint (int x, int y, const std::vector<Slice>& sl) const
 {
+    if (y < rulerH) return -1;
+
     const double pos = xToSample (x);
     int laneCount = 1;
     const auto lanes = computeLanes (sl, laneCount);
-    const int top = laneCount * laneH + 3;
+    const int top = rulerH + laneCount * laneH + 3;
     const int sel = proc.getSelected();
 
     auto contains = [&] (int i) { return pos >= sl[(size_t) i].start && pos < sl[(size_t) i].end; };
 
     if (y < top)
     {
-        const int lane = y / laneH;
+        const int lane = (y - rulerH) / laneH;
         for (int i = (int) sl.size() - 1; i >= 0; --i)
             if (lanes[(size_t) i] == lane && contains (i)) return i;
         return -1;
@@ -136,6 +248,7 @@ WaveformView::EdgeHit WaveformView::edgeAt (int x, const std::vector<Slice>& sl,
     return {};
 }
 
+//==============================================================================
 void WaveformView::timerCallback()
 {
     bool dirty = false;
@@ -145,6 +258,7 @@ void WaveformView::timerCallback()
         seenLoad = proc.loadCounter.load();
         seenSlot = proc.getActiveSlot();
         rebuildPeaks();
+        clearRange();
         zoomFit();
         dirty = true;
     }
@@ -157,11 +271,14 @@ void WaveformView::timerCallback()
     if (dirty) repaint();
 }
 
+//==============================================================================
+// Painting
+//==============================================================================
 void WaveformView::paint (juce::Graphics& g)
 {
     g.fillAll (look::waveBg);
     const int n = proc.getSample().getNumSamples();
-    const int W = getWidth(), H = getHeight();
+    const int W = getWidth(), H = waveHeight();
     const auto col = look::slot (proc.getActiveSlot());
 
     if (n == 0)
@@ -170,22 +287,47 @@ void WaveformView::paint (juce::Graphics& g)
         g.setFont (16.f);
         g.drawText ("Sample " + look::slotLetter (proc.getActiveSlot())
                         + " is empty - drop an audio file here, or press Load...",
-                    getLocalBounds(), juce::Justification::centred);
+                    getLocalBounds().withTrimmedBottom (scrollH), juce::Justification::centred);
         return;
+    }
+
+    // ---- ruler ----
+    g.setColour (juce::Colour (0xff171a1f));
+    g.fillRect (0, 0, W, rulerH);
+    {
+        const double sr = proc.getFileSampleRate();
+        const double secPerPx = viewLen / sr / (double) juce::jmax (1, W);
+        static const double kSteps[] = { 0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5,
+                                         1.0, 2.0, 5.0, 10.0, 30.0, 60.0 };
+        double tick = kSteps[14];
+        for (double st : kSteps) if (st / secPerPx >= 70.0) { tick = st; break; }
+
+        const double tEnd = (viewStart + viewLen) / sr;
+        g.setFont (juce::Font (10.f));
+        for (double t = std::floor ((viewStart / sr) / tick) * tick; t <= tEnd; t += tick)
+        {
+            const float x = sampleToX (t * sr);
+            g.setColour (look::dim.withAlpha (0.7f));
+            g.drawVerticalLine ((int) x, (float) rulerH * 0.55f, (float) rulerH);
+            const juce::String label = tick < 1.0 ? juce::String (t * 1000.0, 0) + " ms"
+                                                   : juce::String (t, tick < 2.0 ? 1 : 0) + " s";
+            g.drawText (label, juce::Rectangle<float> (x + 3.f, 0.f, 70.f, (float) rulerH),
+                        juce::Justification::centredLeft, false);
+        }
     }
 
     const auto sl = proc.getSlices();
     const int sel = proc.getSelected();
     int laneCount = 1;
     const auto lanes = computeLanes (sl, laneCount);
-    const int top = laneCount * laneH + 3;
+    const int top = rulerH + laneCount * laneH + 3;
 
     auto isActive = [&] (size_t i)
     {
         return i < 64 ? ((seenLo >> i) & 1) != 0 : ((seenHi >> (i - 64)) & 1) != 0;
     };
 
-    // tints: playing slices + selected slice
+    // ---- tints: playing slices + selected slice ----
     for (size_t i = 0; i < sl.size(); ++i)
     {
         const float x0 = sampleToX (sl[i].start), x1 = sampleToX (sl[i].end);
@@ -196,20 +338,20 @@ void WaveformView::paint (juce::Graphics& g)
         g.fillRect (juce::Rectangle<float> (x0, (float) top, x1 - x0, (float) (H - top)));
     }
 
-    // waveform
+    // ---- waveform ----
     const float area = (float) (H - top);
     const float mid = top + area * 0.5f, half = area * 0.45f;
     g.setColour (col.withAlpha (0.9f));
     for (int x = 0; x < W; ++x)
     {
         float lo, hi;
-        getRange ((int) xToSample (x), (int) xToSample (x + 1), lo, hi);
+        getPeak ((int) xToSample (x), (int) xToSample (x + 1), lo, hi);
         if (lo > hi) continue;
         const float y1 = mid - hi * half, y2 = mid - lo * half;
         g.fillRect ((float) x, y1, 1.0f, juce::jmax (1.0f, y2 - y1));
     }
 
-    // edges (unselected first, then selected on top)
+    // ---- slice edges (unselected first) ----
     auto hasStartAt = [&] (int pos, size_t except)
     {
         for (size_t j = 0; j < sl.size(); ++j) if (j != except && sl[j].start == pos) return true;
@@ -229,7 +371,7 @@ void WaveformView::paint (juce::Graphics& g)
         }
     }
 
-    // strips
+    // ---- slice strips ----
     g.setFont (juce::Font (11.f));
     auto drawStrip = [&] (size_t i)
     {
@@ -237,7 +379,7 @@ void WaveformView::paint (juce::Graphics& g)
         if (x1 < 0 || x0 > W) return;
 
         const bool selected = (int) i == sel;
-        juce::Rectangle<float> strip (x0, (float) (lanes[i] * laneH + 1), juce::jmax (2.f, x1 - x0), (float) (laneH - 2));
+        juce::Rectangle<float> strip (x0, (float) (rulerH + lanes[i] * laneH + 1), juce::jmax (2.f, x1 - x0), (float) (laneH - 2));
 
         g.setColour (selected ? look::marker : col.withAlpha (isActive (i) ? 0.75f : 0.38f));
         g.fillRect (strip);
@@ -250,6 +392,8 @@ void WaveformView::paint (juce::Graphics& g)
             if (sl[i].key >= 0) label += "  " + look::noteName (sl[i].key);
             if (std::abs (sl[i].pitch) > 0.004f)
                 label += "  " + juce::String (sl[i].pitch > 0 ? "+" : "") + juce::String (sl[i].pitch, 1) + "st";
+            if (sl[i].reverse) label += "  REV";
+            if (sl[i].loop)    label += "  LOOP";
             g.setColour (selected ? juce::Colours::black : juce::Colours::white.withAlpha (0.92f));
             g.drawText (label, strip.reduced (3.f, 0.f), juce::Justification::centredLeft, true);
         }
@@ -257,7 +401,7 @@ void WaveformView::paint (juce::Graphics& g)
     for (size_t i = 0; i < sl.size(); ++i) if ((int) i != sel) drawStrip (i);
     if (sel >= 0 && sel < (int) sl.size()) drawStrip ((size_t) sel);
 
-    // selected slice: bright edges + grips
+    // ---- selected slice: bright edges + grips ----
     if (sel >= 0 && sel < (int) sl.size())
     {
         const float x0 = sampleToX (sl[(size_t) sel].start), x1 = sampleToX (sl[(size_t) sel].end);
@@ -267,10 +411,41 @@ void WaveformView::paint (juce::Graphics& g)
         g.fillRoundedRectangle (x0 - 4.f, mid - 13.f, 8.f, 26.f, 2.f);
         g.fillRoundedRectangle (x1 - 4.f, mid - 13.f, 8.f, 26.f, 2.f);
     }
+
+    // ---- range (section picked on the ruler) ----
+    if (rangeStart >= 0 && rangeEnd > rangeStart)
+    {
+        const float x0 = sampleToX (rangeStart), x1 = sampleToX (rangeEnd);
+        g.setColour (juce::Colours::white.withAlpha (0.10f));
+        g.fillRect (juce::Rectangle<float> (x0, (float) rulerH, x1 - x0, (float) (H - rulerH)));
+        g.setColour (look::accent.withAlpha (0.55f));
+        g.fillRect (juce::Rectangle<float> (x0, 0.f, x1 - x0, (float) rulerH));
+        g.setColour (juce::Colours::white);
+        g.fillRect (x0 - 1.f, 0.f, 2.f, (float) H);
+        g.fillRect (x1 - 1.f, 0.f, 2.f, (float) H);
+
+        const double secs = (rangeEnd - rangeStart) / proc.getFileSampleRate();
+        g.setFont (juce::Font (10.f, juce::Font::bold));
+        g.setColour (juce::Colours::black);
+        g.drawText (juce::String (secs, 3) + " s", juce::Rectangle<float> (x0 + 4.f, 0.f, juce::jmax (0.f, x1 - x0 - 6.f), (float) rulerH),
+                    juce::Justification::centredLeft, true);
+    }
 }
 
+//==============================================================================
+// Mouse
+//==============================================================================
 void WaveformView::mouseMove (const juce::MouseEvent& e)
 {
+    int a, b;
+    if (e.y < rulerH)
+    {
+        const bool onEdge = getRange (a, b) && (std::abs (sampleToX (a) - (float) e.x) <= 6.f
+                                                || std::abs (sampleToX (b) - (float) e.x) <= 6.f);
+        setMouseCursor (onEdge ? juce::MouseCursor::LeftRightResizeCursor : juce::MouseCursor::CrosshairCursor);
+        return;
+    }
+
     const auto sl = proc.getSlices();
     setMouseCursor (edgeAt (e.x, sl, proc.getSelected()).slice >= 0 ? juce::MouseCursor::LeftRightResizeCursor
                                                                     : juce::MouseCursor::NormalCursor);
@@ -300,6 +475,7 @@ bool WaveformView::keyPressed (const juce::KeyPress& k)
         deleteSelected();
         return true;
     }
+    if (k == juce::KeyPress::escapeKey) { clearRange(); return true; }
     return false;
 }
 
@@ -308,6 +484,21 @@ void WaveformView::mouseDown (const juce::MouseEvent& e)
     const int n = proc.getSample().getNumSamples();
     if (n == 0) return;
     grabKeyboardFocus();
+
+    // ---- ruler: pick / adjust the range ----
+    if (e.y < rulerH)
+    {
+        int a, b;
+        rangeDragging = true;
+        if (getRange (a, b) && std::abs (sampleToX (a) - (float) e.x) <= 6.f)       rangeAnchor = b;   // drag the left edge
+        else if (getRange (a, b) && std::abs (sampleToX (b) - (float) e.x) <= 6.f)  rangeAnchor = a;   // drag the right edge
+        else
+        {
+            rangeAnchor = juce::jlimit (0, n, (int) xToSample (e.x));
+            rangeStart = rangeEnd = -1;
+        }
+        return;
+    }
 
     auto sl = proc.getSlices();
     const int sel = proc.getSelected();
@@ -381,9 +572,10 @@ void WaveformView::mouseDown (const juce::MouseEvent& e)
 
 void WaveformView::mouseDrag (const juce::MouseEvent& e)
 {
+    if (rangeDragging) { updateRangeDrag (e.x); return; }
     if (! dragging) return;
-    const int p = juce::jlimit (dragLo, dragHi, (int) xToSample (e.x));
 
+    const int p = juce::jlimit (dragLo, dragHi, (int) xToSample (e.x));
     auto sl = snapshot;
     for (auto& de : dragEdges)
     {
@@ -395,6 +587,14 @@ void WaveformView::mouseDrag (const juce::MouseEvent& e)
 
 void WaveformView::mouseUp (const juce::MouseEvent&)
 {
+    if (rangeDragging)
+    {
+        rangeDragging = false;
+        if (rangeEnd - rangeStart < SliceSamplerProcessor::minSliceSamples) clearRange();   // a plain click clears it
+        repaint();
+        return;
+    }
+
     if (previewIdx >= 0) { proc.previewSlice (previewSlot, previewIdx, 0, false); previewIdx = -1; }
     dragging = false;
 }
@@ -402,7 +602,7 @@ void WaveformView::mouseUp (const juce::MouseEvent&)
 void WaveformView::mouseDoubleClick (const juce::MouseEvent& e)
 {
     const int n = proc.getSample().getNumSamples();
-    if (n == 0) return;
+    if (n == 0 || e.y < rulerH) return;
 
     auto sl = proc.getSlices();
     const int pos = (int) xToSample (e.x);
@@ -416,7 +616,8 @@ void WaveformView::mouseDoubleClick (const juce::MouseEvent& e)
         if (pos > s.start + minLen && pos < s.end - minLen)
         {
             Slice b;
-            b.start = pos; b.end = s.end; b.key = proc.nextFreeKey(); b.pitch = s.pitch; b.id = -1;
+            b.start = pos; b.end = s.end; b.key = proc.nextFreeKey(); b.pitch = s.pitch;
+            b.reverse = s.reverse; b.loop = s.loop; b.id = -1;
             s.end = pos;
             sl.insert (sl.begin() + idx + 1, b);
             proc.commitSlices (sl);
@@ -452,10 +653,23 @@ void WaveformView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseW
     else
     {
         const double anchor = xToSample (e.x);
-        const double newLen = juce::jlimit (64.0, (double) n, viewLen * std::exp (-w.deltaY * 0.8));
+        const double newLen = juce::jlimit (juce::jmin (64.0, (double) n), (double) n, viewLen * std::exp (-w.deltaY * 0.8));
         viewStart = anchor - (double) e.x / juce::jmax (1, getWidth()) * newLen;
         viewLen = newLen;
     }
+    clampView();
+    repaint();
+}
+
+void WaveformView::mouseMagnify (const juce::MouseEvent& e, float scaleFactor)
+{
+    const int n = proc.getSample().getNumSamples();
+    if (n == 0 || scaleFactor <= 0.f) return;
+
+    const double anchor = xToSample (e.x);
+    const double newLen = juce::jlimit (juce::jmin (64.0, (double) n), (double) n, viewLen / (double) scaleFactor);
+    viewStart = anchor - (double) e.x / juce::jmax (1, getWidth()) * newLen;
+    viewLen = newLen;
     clampView();
     repaint();
 }

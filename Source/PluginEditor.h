@@ -52,6 +52,9 @@ private:
     void clearLane();
     void clearGrid();
     void updateInfoLabel();
+    void setRangePlaying (bool on);
+    void rangeToNewSlice (bool loop);
+    void cropOrCut (bool crop);
 
     void setupSlider (juce::Slider&, juce::Label&, const juce::String& text, const juce::String& suffix = {});
     void setupKnob (juce::Slider&, juce::Label&, const juce::String& text);
@@ -68,6 +71,20 @@ private:
                      unloadButton { "Unload" };
     juce::TextButton slotButtons[SliceSamplerProcessor::numSlots];
     juce::Label fileLabel;
+
+    // zoom + range toolbar
+    juce::TextButton zoomOutButton { "-" }, zoomInButton { "+" }, zoomSelButton { "Zoom sel" },
+                     rangeSliceButton { "Use slice" }, rangePlayButton { "Play range" },
+                     rangeToSliceButton { "To slice" }, rangeToLoopButton { "To loop" },
+                     cropButton { "Crop" }, cutButton { "Cut" }, undoButton { "Undo edit" };
+    juce::Label rangeTag;
+
+    // effects: filter, LFO, retrigger, reverse / loop
+    juce::Label fxTag, lfoTag, fCutoffLabel, fResLabel, lfoRateLabel, lfoDepthLabel, retrigLabel;
+    juce::Slider fCutoffSlider, fResSlider, lfoRateSlider, lfoDepthSlider;
+    juce::ComboBox fTypeBox, lfoDestBox, lfoShapeBox, lfoSyncBox, retrigBox;
+    juce::ToggleButton revSampleButton { "Reverse sample" }, revSliceButton { "Reverse slice" },
+                       loopSliceButton { "Loop slice" };
 
     // slicing tools
     juce::TextButton detectButton { "Detect" }, gridButton { "Slice to grid" },
@@ -103,14 +120,16 @@ private:
                      clearLaneButton { "Clear lane" }, clearGridButton { "Clear grid" };
 
     std::unique_ptr<SliderAtt> sensAtt, bpmAtt, gainAtt, attackAtt, releaseAtt, startAtt, rootAtt,
-                               samplePitchAtt, stepsAtt, swingAtt, tempoAtt;
-    std::unique_ptr<ComboAtt> divAtt, triggerAtt, playModeAtt, rateAtt;
-    std::unique_ptr<ButtonAtt> chokeAtt, loopAtt, gridOnAtt, laneChokeAtt;
+                               samplePitchAtt, stepsAtt, swingAtt, tempoAtt, fCutoffAtt, fResAtt, lfoRateAtt, lfoDepthAtt;
+    std::unique_ptr<ComboAtt> divAtt, triggerAtt, playModeAtt, rateAtt, fTypeAtt, lfoDestAtt, lfoShapeAtt,
+                              lfoSyncAtt, retrigAtt;
+    std::unique_ptr<ButtonAtt> chokeAtt, loopAtt, gridOnAtt, laneChokeAtt, revSampleAtt;
 
     std::unique_ptr<juce::FileChooser> chooser;
     std::atomic<bool> learning { false };
     std::atomic<int> learnedNote { -1 };
-    int lastStartVal = 36, lastSlot = -1;
+    int lastStartVal = 36, lastSlot = -1, rangeSlot = 0;
+    bool rangePlaying = false;
     juce::String lastFileLabel, lastInfo;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SliceSamplerEditor)

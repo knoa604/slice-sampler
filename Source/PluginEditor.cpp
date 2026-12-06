@@ -77,6 +77,20 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     for (auto* t : { &chokeButton, &loopButton, &gridOnButton, &laneChokeButton })
         addAndMakeVisible (t);
 
+    for (auto* b : { &zoomOutButton, &zoomInButton, &zoomSelButton, &rangeSliceButton, &rangePlayButton,
+                     &rangeToSliceButton, &rangeToLoopButton, &cropButton, &cutButton, &undoButton })
+        addAndMakeVisible (b);
+    for (auto* c : { &fTypeBox, &lfoDestBox, &lfoShapeBox, &lfoSyncBox, &retrigBox })
+        addAndMakeVisible (c);
+    for (auto* t : { &revSampleButton, &revSliceButton, &loopSliceButton })
+        addAndMakeVisible (t);
+    setupTag (rangeTag, "RANGE");
+    setupTag (fxTag, "FILTER");
+    setupTag (lfoTag, "LFO");
+    rangePlayButton.setClickingTogglesState (true);
+    rangePlayButton.setColour (juce::TextButton::buttonOnColourId, look::accent);
+    rangePlayButton.setColour (juce::TextButton::textColourOnId, juce::Colours::black);
+
     // ---- sample slots ----
     for (int i = 0; i < SliceSamplerProcessor::numSlots; ++i)
     {
@@ -130,6 +144,13 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     setupKnob (samplePitchKnob, samplePitchLabel, "SAMPLE PITCH");
     setupKnob (slicePitchKnob, slicePitchLabel, "SLICE PITCH");
 
+    setupSlider (fCutoffSlider, fCutoffLabel, "Cutoff", " Hz");
+    setupSlider (fResSlider, fResLabel, "Res");
+    setupSlider (lfoRateSlider, lfoRateLabel, "Rate", " Hz");
+    setupSlider (lfoDepthSlider, lfoDepthLabel, "Depth");
+    setupLabel (retrigLabel, "Retrig");
+    retrigLabel.setJustificationType (juce::Justification::centredRight);
+
     for (auto* s : { &startSlider, &rootSlider })
     {
         s->setNumDecimalPlacesToDisplay (0);
@@ -143,6 +164,11 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     seedSlider.setRange (0, 9999, 1); seedSlider.setValue (1, juce::dontSendNotification);
 
     // ---- combos ----
+    fTypeBox.addItemList ({ "Off", "Low-pass", "High-pass", "Band-pass" }, 1);
+    lfoDestBox.addItemList ({ "Off", "Filter", "Pitch", "Amp", "Pan" }, 1);
+    lfoShapeBox.addItemList ({ "Sine", "Triangle", "Square", "Saw", "Random" }, 1);
+    lfoSyncBox.addItemList ({ "Free", "1 bar", "1/2", "1/4", "1/8", "1/16" }, 1);
+    retrigBox.addItemList ({ "Off", "1/4", "1/8", "1/16", "1/32" }, 1);
     setupLabel (poolLabel, "Pool");
     setupLabel (orderLabel, "Order");
     divBox.addItemList ({ "1 bar", "1/2 note", "1/4 (beat)", "1/8", "1/16" }, 1);
@@ -180,6 +206,15 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     loopAtt     = std::make_unique<ButtonAtt> (proc.apvts, "loop", loopButton);
     gridOnAtt   = std::make_unique<ButtonAtt> (proc.apvts, "gridOn", gridOnButton);
     laneChokeAtt = std::make_unique<ButtonAtt> (proc.apvts, "laneChoke", laneChokeButton);
+    fCutoffAtt  = std::make_unique<SliderAtt> (proc.apvts, "fCutoff", fCutoffSlider);
+    fResAtt     = std::make_unique<SliderAtt> (proc.apvts, "fRes", fResSlider);
+    lfoRateAtt  = std::make_unique<SliderAtt> (proc.apvts, "lfoRate", lfoRateSlider);
+    lfoDepthAtt = std::make_unique<SliderAtt> (proc.apvts, "lfoDepth", lfoDepthSlider);
+    fTypeAtt    = std::make_unique<ComboAtt>  (proc.apvts, "fType", fTypeBox);
+    lfoDestAtt  = std::make_unique<ComboAtt>  (proc.apvts, "lfoDest", lfoDestBox);
+    lfoShapeAtt = std::make_unique<ComboAtt>  (proc.apvts, "lfoShape", lfoShapeBox);
+    lfoSyncAtt  = std::make_unique<ComboAtt>  (proc.apvts, "lfoSync", lfoSyncBox);
+    retrigAtt   = std::make_unique<ComboAtt>  (proc.apvts, "retrig", retrigBox);
     bindSamplePitch();
 
     lastStartVal = (int) startSlider.getValue();
@@ -202,6 +237,19 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     {
         proc.setSlicePitch (proc.getSelected(), (float) slicePitchKnob.getValue());
     };
+
+    zoomOutButton.onClick     = [this] { waveform.zoomBy (2.0); };
+    zoomInButton.onClick      = [this] { waveform.zoomBy (0.5); };
+    zoomSelButton.onClick     = [this] { waveform.zoomToSelection(); };
+    rangeSliceButton.onClick  = [this] { waveform.rangeFromSelectedSlice(); };
+    rangePlayButton.onClick   = [this] { setRangePlaying (rangePlayButton.getToggleState()); };
+    rangeToSliceButton.onClick = [this] { rangeToNewSlice (false); };
+    rangeToLoopButton.onClick = [this] { rangeToNewSlice (true); };
+    cropButton.onClick        = [this] { cropOrCut (true); };
+    cutButton.onClick         = [this] { cropOrCut (false); };
+    undoButton.onClick        = [this] { setRangePlaying (false); proc.undoEdit(); waveform.clearRange(); };
+    revSliceButton.onClick    = [this] { proc.setSliceReverse (proc.getSelected(), revSliceButton.getToggleState()); };
+    loopSliceButton.onClick   = [this] { proc.setSliceLoop (proc.getSelected(), loopSliceButton.getToggleState()); };
 
     waveform.onFileDropped = [this] (const juce::File& f) { loadFile (f); };
     loadButton.onClick     = [this] { chooseAndLoad(); };
@@ -236,13 +284,14 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     proc.keyboardState.addListener (this);
 
     setResizable (true, true);
-    setResizeLimits (980, 780, 1800, 1200);
-    setSize (1100, 900);
+    setResizeLimits (980, 840, 1800, 1300);
+    setSize (1100, 990);
     startTimerHz (20);
 }
 
 SliceSamplerEditor::~SliceSamplerEditor()
 {
+    setRangePlaying (false);
     proc.keyboardState.removeListener (this);
 }
 
@@ -290,10 +339,14 @@ void SliceSamplerEditor::setupTag (juce::Label& l, const juce::String& text)
 
 void SliceSamplerEditor::bindSamplePitch()
 {
+    const int slot = proc.getActiveSlot();
     samplePitchAtt.reset();
-    samplePitchAtt = std::make_unique<SliderAtt> (proc.apvts, "pitch" + juce::String (proc.getActiveSlot()), samplePitchKnob);
-    samplePitchLabel.setText ("SAMPLE " + look::slotLetter (proc.getActiveSlot()) + " PITCH", juce::dontSendNotification);
-    samplePitchKnob.setColour (juce::Slider::rotarySliderFillColourId, look::slot (proc.getActiveSlot()));
+    samplePitchAtt = std::make_unique<SliderAtt> (proc.apvts, "pitch" + juce::String (slot), samplePitchKnob);
+    revSampleAtt.reset();
+    revSampleAtt = std::make_unique<ButtonAtt> (proc.apvts, "reverse" + juce::String (slot), revSampleButton);
+    samplePitchLabel.setText ("SAMPLE " + look::slotLetter (slot) + " PITCH", juce::dontSendNotification);
+    samplePitchKnob.setColour (juce::Slider::rotarySliderFillColourId, look::slot (slot));
+    revSampleButton.setButtonText ("Reverse sample " + look::slotLetter (slot));
 }
 
 void SliceSamplerEditor::paint (juce::Graphics& g) { g.fillAll (look::bg); }
@@ -312,8 +365,6 @@ void SliceSamplerEditor::resized()
     loadButton.setBounds (top.removeFromLeft (80));
     top.removeFromLeft (8);
     exportButton.setBounds (top.removeFromRight (130));
-    top.removeFromRight (6);
-    fitButton.setBounds (top.removeFromRight (50));
     fileLabel.setBounds (top);
     r.removeFromTop (4);
 
@@ -351,14 +402,30 @@ void SliceSamplerEditor::resized()
     place (row, deleteButton, 90, 16);
     place (row, startLabel, 70, 0);
     place (row, startSlider, 150);
-    r.removeFromTop (6);
+    r.removeFromTop (4);
+
+    // zoom + range
+    row = r.removeFromTop (28);
+    place (row, zoomOutButton, 30, 2);
+    place (row, zoomInButton, 30, 2);
+    place (row, fitButton, 44, 2);
+    place (row, zoomSelButton, 76, 16);
+    place (row, rangeTag, 56, 0);
+    place (row, rangeSliceButton, 80);
+    place (row, rangePlayButton, 90);
+    place (row, rangeToSliceButton, 76);
+    place (row, rangeToLoopButton, 76);
+    place (row, cropButton, 54);
+    place (row, cutButton, 54, 16);
+    place (row, undoButton, 90);
+    r.removeFromTop (4);
 
     // ---- bottom up ----
     keyboard.setBounds (r.removeFromBottom (72));
     keyboard.setKeyWidth ((float) keyboard.getWidth() / 75.f);
     r.removeFromBottom (6);
 
-    grid.setBounds (r.removeFromBottom (150));
+    grid.setBounds (r.removeFromBottom (140));
     r.removeFromBottom (6);
 
     auto gen2 = r.removeFromBottom (28);
@@ -366,6 +433,10 @@ void SliceSamplerEditor::resized()
     auto gen1 = r.removeFromBottom (28);
     r.removeFromBottom (4);
     auto transport = r.removeFromBottom (28);
+    r.removeFromBottom (8);
+    auto lfoRow = r.removeFromBottom (28);
+    r.removeFromBottom (4);
+    auto filterRow = r.removeFromBottom (28);
     r.removeFromBottom (8);
 
     place (gen2, poolLabel, 34, 0);
@@ -402,6 +473,27 @@ void SliceSamplerEditor::resized()
     place (transport, tempoSlider, 130, 10);
     place (transport, gridOnButton, 90);
     place (transport, laneChokeButton, 100);
+
+    place (lfoRow, lfoTag, 40, 0);
+    place (lfoRow, lfoDestBox, 90, 6);
+    place (lfoRow, lfoShapeBox, 86, 6);
+    place (lfoRow, lfoRateLabel, 36, 0);
+    place (lfoRow, lfoRateSlider, 140, 6);
+    place (lfoRow, lfoSyncBox, 80, 10);
+    place (lfoRow, lfoDepthLabel, 46, 0);
+    place (lfoRow, lfoDepthSlider, 130, 16);
+    place (lfoRow, retrigLabel, 50, 0);
+    place (lfoRow, retrigBox, 76);
+
+    place (filterRow, fxTag, 52, 0);
+    place (filterRow, fTypeBox, 100, 6);
+    place (filterRow, fCutoffLabel, 50, 0);
+    place (filterRow, fCutoffSlider, 170, 8);
+    place (filterRow, fResLabel, 36, 0);
+    place (filterRow, fResSlider, 110, 16);
+    place (filterRow, revSampleButton, 130);
+    place (filterRow, revSliceButton, 116);
+    place (filterRow, loopSliceButton, 104);
 
     // playback controls (left) + pitch knobs (right)
     auto block = r.removeFromBottom (96);
@@ -626,6 +718,21 @@ void SliceSamplerEditor::timerCallback()
     if (! slicePitchKnob.isMouseButtonDown() && ! slicePitchKnob.hasKeyboardFocus (true))
         slicePitchKnob.setValue (valid ? (double) sl[(size_t) sel].pitch : 0.0, juce::dontSendNotification);
 
+    // range / edit buttons
+    int ra, rb;
+    const bool hasRange = waveform.getRange (ra, rb) && proc.isSlotLoaded (active);
+    for (auto* b : { &rangePlayButton, &rangeToSliceButton, &rangeToLoopButton, &cropButton, &cutButton })
+        b->setEnabled (hasRange);
+    rangeSliceButton.setEnabled (valid);
+    undoButton.setEnabled (proc.canUndo());
+    if (rangePlaying && (! hasRange || rangeSlot != active)) setRangePlaying (false);
+
+    // slice effect toggles follow the selected slice
+    revSliceButton.setEnabled (valid);
+    loopSliceButton.setEnabled (valid);
+    revSliceButton.setToggleState (valid && sl[(size_t) sel].reverse, juce::dontSendNotification);
+    loopSliceButton.setToggleState (valid && sl[(size_t) sel].loop, juce::dontSendNotification);
+
     keyboard.repaint();   // the key map can change without anything else changing
 }
 
@@ -670,4 +777,57 @@ void SliceSamplerEditor::chooseAndExport()
                 count > 0 ? "Wrote " + juce::String (count) + " slice(s) into the new folder:\n" + created.getFullPathName()
                           : juce::String ("Nothing was exported - check that the folder is writable."));
         });
+}
+
+//==============================================================================
+// Range actions
+//==============================================================================
+void SliceSamplerEditor::setRangePlaying (bool on)
+{
+    if (rangePlaying)
+    {
+        proc.previewRange (rangeSlot, 0, 0, false);
+        rangePlaying = false;
+    }
+
+    if (on)
+    {
+        int a, b;
+        if (waveform.getRange (a, b))
+        {
+            rangeSlot = proc.getActiveSlot();
+            proc.previewRange (rangeSlot, a, b, true);
+            rangePlaying = true;
+        }
+    }
+    rangePlayButton.setToggleState (rangePlaying, juce::dontSendNotification);
+}
+
+void SliceSamplerEditor::rangeToNewSlice (bool loop)
+{
+    int a, b;
+    if (! waveform.getRange (a, b)) return;
+
+    auto sl = proc.getSlices();
+    SliceSamplerProcessor::Slice s;
+    s.start = a; s.end = b; s.key = proc.nextFreeKey(); s.loop = loop; s.id = -1;
+    sl.push_back (s);
+    proc.commitSlices (sl);
+    proc.setSelected ((int) sl.size() - 1);
+}
+
+void SliceSamplerEditor::cropOrCut (bool crop)
+{
+    int a, b;
+    if (! waveform.getRange (a, b)) return;
+
+    setRangePlaying (false);
+    const bool ok = crop ? proc.cropToRange (a, b) : proc.cutRange (a, b);
+    if (! ok)
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Can't edit",
+                                                "That would leave the sample too short.");
+        return;
+    }
+    waveform.clearRange();
 }

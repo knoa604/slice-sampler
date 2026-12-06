@@ -94,12 +94,16 @@ void GridView::paint (juce::Graphics& g)
                 g.drawText (look::slotLetter (c.slot) + (idx >= 0 ? juce::String (idx + 1) : juce::String ("?")),
                             r, juce::Justification::centred, false);
 
+                g.setFont (juce::Font (10.f));
                 if (c.semis != 0)
-                {
-                    g.setFont (juce::Font (10.f));
                     g.drawText ((c.semis > 0 ? "+" : "") + juce::String (c.semis),
                                 r.reduced (3.f, 1.f), juce::Justification::bottomRight, false);
-                }
+
+                juce::String marks;
+                if (c.rev) marks += "R";
+                if (c.retrig > 1) marks += (marks.isEmpty() ? "" : " ") + juce::String ("x") + juce::String (c.retrig);
+                if (marks.isNotEmpty())
+                    g.drawText (marks, r.reduced (3.f, 1.f), juce::Justification::topLeft, false);
             }
 
             if (lane == selLane && step == selStep)
@@ -223,14 +227,16 @@ void GridView::mouseUp (const juce::MouseEvent& e)
     repaint();
 }
 
-void GridView::nudgeCell (int lane, int step, int semisDelta, float velDelta)
+void GridView::nudgeCell (int lane, int step, int semisDelta, float velDelta, int retrigDelta, bool flipReverse)
 {
     auto grid = proc.getGrid();
     Cell c = grid[(size_t) lane][(size_t) step];
     if (! c.filled()) return;
 
-    c.semis = juce::jlimit (-24, 24, c.semis + semisDelta);
-    c.vel   = juce::jlimit (0.05f, 1.0f, c.vel + velDelta);
+    c.semis  = juce::jlimit (-24, 24, c.semis + semisDelta);
+    c.vel    = juce::jlimit (0.05f, 1.0f, c.vel + velDelta);
+    c.retrig = juce::jlimit (1, 8, c.retrig + retrigDelta);
+    if (flipReverse) c.rev = ! c.rev;
     proc.setCell (lane, step, c);
 }
 
@@ -244,8 +250,9 @@ void GridView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheel
     const int dir = wheelAccum > 0 ? 1 : -1;
     wheelAccum = 0.f;
 
-    if (e.mods.isShiftDown()) nudgeCell (lane, step, 0, 0.05f * (float) dir);
-    else                      nudgeCell (lane, step, dir, 0.f);
+    if (e.mods.isShiftDown())    nudgeCell (lane, step, 0, 0.05f * (float) dir);
+    else if (e.mods.isAltDown()) nudgeCell (lane, step, 0, 0.f, dir);
+    else                         nudgeCell (lane, step, dir, 0.f);
     repaint();
 }
 
@@ -259,7 +266,15 @@ bool GridView::keyPressed (const juce::KeyPress& k)
         repaint();
         return true;
     }
-    if (k == juce::KeyPress::upKey)   { nudgeCell (selLane, selStep, 1, 0.f);  repaint(); return true; }
-    if (k == juce::KeyPress::downKey) { nudgeCell (selLane, selStep, -1, 0.f); repaint(); return true; }
+    if (k == juce::KeyPress::upKey)    { nudgeCell (selLane, selStep, 1, 0.f);       repaint(); return true; }
+    if (k == juce::KeyPress::downKey)  { nudgeCell (selLane, selStep, -1, 0.f);      repaint(); return true; }
+    if (k == juce::KeyPress::rightKey) { nudgeCell (selLane, selStep, 0, 0.f, 1);    repaint(); return true; }
+    if (k == juce::KeyPress::leftKey)  { nudgeCell (selLane, selStep, 0, 0.f, -1);   repaint(); return true; }
+    if (k.getTextCharacter() == 'r' || k.getTextCharacter() == 'R')
+    {
+        nudgeCell (selLane, selStep, 0, 0.f, 0, true);
+        repaint();
+        return true;
+    }
     return false;
 }

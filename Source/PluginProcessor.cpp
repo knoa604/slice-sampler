@@ -7,6 +7,51 @@ namespace
 {
     constexpr float  kDivisionsPerBeat[] = { 0.25f, 0.5f, 1.f, 2.f, 4.f }; // bar, 1/2, 1/4, 1/8, 1/16
     constexpr double kStepsPerBeat[]     = { 1.0, 2.0, 4.0, 8.0 };         // grid rate: 1/4, 1/8, 1/16, 1/32
+    constexpr double kRetrigBeats[]      = { 1.0, 0.5, 0.25, 0.125 };      // keyboard retrigger: 1/4 .. 1/32
+    constexpr double kLfoBeats[]         = { 4.0, 2.0, 1.0, 0.5, 0.25 };   // LFO sync: 1 bar .. 1/16
+
+    constexpr int   kCtl    = 16;      // filter + LFO are updated every 16 samples
+    constexpr float kXfade  = 64.f;    // retrigger crossfade length in samples
+
+    float lfoValue (int shape, double p, float hold)
+    {
+        switch (shape)
+        {
+            case 0:  return (float) std::sin (2.0 * juce::MathConstants<double>::pi * p);
+            case 1:  { const float t = (float) p; return t < 0.25f ? 4.f * t : (t < 0.75f ? 2.f - 4.f * t : 4.f * t - 4.f); }
+            case 2:  return p < 0.5 ? 1.f : -1.f;
+            case 3:  return (float) (2.0 * p - 1.0);
+            default: return hold;                     // random (sample & hold)
+        }
+    }
+
+    // Returns the edited audio ('c' = keep a..b, 'x' = remove a..b) and remaps the slices to match.
+    juce::AudioBuffer<float> editBuffer (const juce::AudioBuffer<float>& src, char type, int a, int b,
+                                         std::vector<SliceSamplerProcessor::Slice>& slices)
+    {
+        const int n = src.getNumSamples();
+        const int len = b - a;
+        const bool crop = type == 'c';
+        const int newN = crop ? len : n - len;
+
+        juce::AudioBuffer<float> out (2, newN);
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            if (crop) out.copyFrom (ch, 0, src, ch, a, len);
+            else { out.copyFrom (ch, 0, src, ch, 0, a); out.copyFrom (ch, a, src, ch, b, n - b); }
+        }
+
+        auto map = [=] (int p) { return crop ? juce::jlimit (0, len, p - a) : (p <= a ? p : (p >= b ? p - len : a)); };
+        std::vector<SliceSamplerProcessor::Slice> kept;
+        for (auto sl : slices)
+        {
+            sl.start = map (sl.start);
+            sl.end = map (sl.end);
+            if (sl.end - sl.start >= SliceSamplerProcessor::minSliceSamples) kept.push_back (sl);
+        }
+        slices = std::move (kept);
+        return out;
+    }
 }
 
 //==============================================================================
@@ -50,6 +95,31 @@ juce::AudioProcessorValueTreeState::ParameterLayout SliceSamplerProcessor::creat
     l.add (std::make_unique<AudioParameterFloat> (ParameterID { "seqTempo", 1 }, "Internal tempo",
            NormalisableRange<float> (40.f, 300.f, 0.01f), 120.f));
     l.add (std::make_unique<AudioParameterBool> (ParameterID { "laneChoke", 1 }, "Lane choke", true));
+
+    for (int i = 0; i < numSlots; ++i)
+        l.add (std::make_unique<AudioParameterBool> (ParameterID { "reverse" + String (i), 1 },
+               "Reverse sample " + String::charToString ((juce_wchar) ('A' + i)), false));
+
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "fType", 1 }, "Filter type",
+           StringArray { "Off", "Low-pass", "High-pass", "Band-pass" }, 0));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "fCutoff", 1 }, "Filter cutoff",
+           NormalisableRange<float> (20.f, 20000.f, 0.01f, 0.3f), 8000.f));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "fRes", 1 }, "Filter resonance",
+           NormalisableRange<float> (0.f, 1.f, 0.001f), 0.2f));
+
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "lfoDest", 1 }, "LFO target",
+           StringArray { "Off", "Filter", "Pitch", "Amp", "Pan" }, 0));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "lfoShape", 1 }, "LFO shape",
+           StringArray { "Sine", "Triangle", "Square", "Saw", "Random" }, 0));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "lfoRate", 1 }, "LFO rate",
+           NormalisableRange<float> (0.05f, 20.f, 0.01f, 0.4f), 4.f));
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "lfoSync", 1 }, "LFO sync",
+           StringArray { "Free", "1 bar", "1/2", "1/4", "1/8", "1/16" }, 0));
+    l.add (std::make_unique<AudioParameterFloat> (ParameterID { "lfoDepth", 1 }, "LFO depth",
+           NormalisableRange<float> (0.f, 1.f, 0.001f), 0.5f));
+
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "retrig", 1 }, "Retrigger",
+           StringArray { "Off", "1/4", "1/8", "1/16", "1/32" }, 0));
     return l;
 }
 
@@ -77,6 +147,17 @@ SliceSamplerProcessor::SliceSamplerProcessor()
     pSeqTempo  = apvts.getRawParameterValue ("seqTempo");
     pGridOn    = apvts.getRawParameterValue ("gridOn");
     pLaneChoke = apvts.getRawParameterValue ("laneChoke");
+    pFType     = apvts.getRawParameterValue ("fType");
+    pFCutoff   = apvts.getRawParameterValue ("fCutoff");
+    pFRes      = apvts.getRawParameterValue ("fRes");
+    pLfoDest   = apvts.getRawParameterValue ("lfoDest");
+    pLfoShape  = apvts.getRawParameterValue ("lfoShape");
+    pLfoRate   = apvts.getRawParameterValue ("lfoRate");
+    pLfoSync   = apvts.getRawParameterValue ("lfoSync");
+    pLfoDepth  = apvts.getRawParameterValue ("lfoDepth");
+    pRetrig    = apvts.getRawParameterValue ("retrig");
+    for (int i = 0; i < numSlots; ++i)
+        pReverse[i] = apvts.getRawParameterValue ("reverse" + juce::String (i));
     for (int i = 0; i < numSlots; ++i)
         pSamplePitch[i] = apvts.getRawParameterValue ("pitch" + juce::String (i));
 }
@@ -127,6 +208,19 @@ void SliceSamplerProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
 
         if (ev.slot < 0 || ev.slot >= numSlots) continue;
         auto& sd = slots[(size_t) ev.slot];
+
+        if (ev.start >= 0)                       // a section of the waveform, looped while held
+        {
+            const int note = 5000 + ev.slot;
+            const int total = sd.buffer.getNumSamples();
+            if (ev.on && total > 0)
+                startRegion (ev.slot, -1, juce::jlimit (0, total, ev.start), juce::jlimit (0, total, ev.end), true,
+                             pReverse[ev.slot]->load() > 0.5f, note, 0.8f, pSamplePitch[ev.slot]->load(), -1, 1);
+            else
+                releaseNote (note);
+            continue;
+        }
+
         if (ev.slice < 0 || ev.slice >= (int) sd.slices.size()) continue;
 
         const int note = 1000 + ev.slot * 128 + ev.slice;
@@ -181,47 +275,59 @@ void SliceSamplerProcessor::computeSequencerEvents (int n, SeqEvent* out, int& c
 {
     count = 0;
     bool running = false, followingHost = false;
-    double ppq0 = 0.0, bpm = pSeqTempo->load();
+    double ppq0 = 0.0, hostBpm = 0.0, bpm = pSeqTempo->load();
+    const bool gridOn = pGridOn->load() > 0.5f;
 
-    if (pGridOn->load() > 0.5f)
+    if (auto* ph = getPlayHead())
     {
-        // The host wins whenever its transport is rolling...
-        if (auto* ph = getPlayHead())
+        const auto pos = ph->getPosition();
+        if (pos.hasValue())
         {
-            const auto pos = ph->getPosition();
-            if (pos.hasValue() && pos->getIsPlaying())
+            const auto b = pos->getBpm();
+            if (b.hasValue() && *b > 1.0) hostBpm = *b;
+
+            // The host wins whenever its transport is rolling...
+            const auto ppq = pos->getPpqPosition();
+            if (gridOn && pos->getIsPlaying() && ppq.hasValue())
             {
-                const auto ppq = pos->getPpqPosition();
-                if (ppq.hasValue())
-                {
-                    running = true; followingHost = true;
-                    ppq0 = *ppq;
-                    const auto b = pos->getBpm();
-                    if (b.hasValue()) bpm = *b;
-                }
+                running = true; followingHost = true;
+                ppq0 = *ppq;
+                if (hostBpm > 0.0) bpm = hostBpm;
             }
         }
-        // ...otherwise the plugin's own Play button drives the grid.
-        if (! running && internalRun.load())
-        {
-            if (! internalActive) { internalActive = true; internalPpq = 0.0; }
-            running = true;
-            ppq0 = internalPpq;
-        }
+    }
+    currentBpm = hostBpm > 0.0 ? hostBpm : (double) pSeqTempo->load();   // used by LFO sync + retrigger
+
+    // ...otherwise the plugin's own Play button drives the grid.
+    if (gridOn && ! running && internalRun.load())
+    {
+        if (! internalActive) { internalActive = true; internalPpq = 0.0; }
+        running = true;
+        ppq0 = internalPpq;
     }
 
     if (! running || followingHost) internalActive = false;
     if (! running || bpm < 1.0)
     {
+        if (seqWasRunning)      // transport stopped: let looping grid hits fade out instead of hanging
+            for (auto& v : voices)
+                if (v.active && v.lane >= 0 && v.loop && ! v.releasing)
+                {
+                    v.releasing = true;
+                    v.relStep = 1.0f / (float) juce::jmax (1.0, pRelease->load() * 0.001 * hostSampleRate);
+                }
+        seqWasRunning = false;
         playStep = -1;
         return;
     }
+    seqWasRunning = true;
 
     const double ppqPerSample = bpm / 60.0 / hostSampleRate;
     const double ppq1 = ppq0 + n * ppqPerSample;
     const double spb = kStepsPerBeat[juce::jlimit (0, 3, (int) pRate->load())];
     const double swing = pSwing->load() * 0.5;      // odd steps are pushed late by up to half a step
     const int len = getNumSteps();
+    stepLenSamples = 60.0 / bpm / spb * hostSampleRate;
 
     const long long sFirst = (long long) std::floor (ppq0 * spb) - 1;
     const long long sLast  = (long long) std::floor (ppq1 * spb) + 1;
@@ -291,19 +397,30 @@ void SliceSamplerProcessor::releaseNote (int note)
         }
 }
 
-void SliceSamplerProcessor::startVoice (int slot, int sliceIdx, int note, float vel, float semis, int lane)
+void SliceSamplerProcessor::startVoice (int slot, int sliceIdx, int note, float vel, float semis, int lane,
+                                        int retrig, bool cellReverse)
 {
     auto& sd = slots[(size_t) slot];
     if (sd.buffer.getNumSamples() == 0 || sliceIdx < 0 || sliceIdx >= (int) sd.slices.size()) return;
 
     const auto& s = sd.slices[(size_t) sliceIdx];
-    if (s.end - s.start < 2) return;
+    const bool loop = s.loop || (lane < 0 && isPitchedMode() && pLoop->load() > 0.5f);
+    const int rev = (pReverse[slot]->load() > 0.5f ? 1 : 0) ^ (s.reverse ? 1 : 0) ^ (cellReverse ? 1 : 0);
+
+    startRegion (slot, sliceIdx, s.start, s.end, loop, rev != 0, note, vel, semis, lane, retrig);
+}
+
+void SliceSamplerProcessor::startRegion (int slot, int sliceIdx, int start, int end, bool loop, bool reverse,
+                                         int note, float vel, float semis, int lane, int retrig)
+{
+    auto& sd = slots[(size_t) slot];
+    if (sd.buffer.getNumSamples() == 0 || end - start < 2) return;
 
     const float fastRelease = 1.0f / (float) (0.004 * hostSampleRate);
     if (lane < 0 && pChoke->load() > 0.5f)
         for (auto& v : voices)
             if (v.active && ! v.releasing && v.lane < 0) { v.releasing = true; v.relStep = fastRelease; }
-    if (lane >= 0 && pLaneChoke->load() > 0.5f)
+    if (lane >= 0 && (pLaneChoke->load() > 0.5f || loop))     // looping hits always cut the previous one
         for (auto& v : voices)
             if (v.active && ! v.releasing && v.lane == lane) { v.releasing = true; v.relStep = fastRelease; }
 
@@ -311,12 +428,37 @@ void SliceSamplerProcessor::startVoice (int slot, int sliceIdx, int note, float 
     for (auto& v : voices) if (! v.active) { target = &v; break; }
     if (target == nullptr) { target = &voices[stealIndex]; stealIndex = (stealIndex + 1) % maxVoices; }
 
-    target->active = true;   target->releasing = false;
+    *target = Voice();
+    target->active = true;
     target->note = note;     target->slot = slot;  target->slice = sliceIdx;  target->lane = lane;
-    target->start = s.start; target->end = s.end;  target->pos = s.start;
+    target->start = start;   target->end = end;
+    target->reverse = reverse;
+    target->pos = reverse ? (double) end - 1.0 : (double) start;
     target->ratio = juce::jlimit (1.0 / 64.0, 64.0, std::pow (2.0, (double) semis / 12.0));
-    target->loop = lane < 0 && isPitchedMode() && pLoop->load() > 0.5f;
-    target->vel = vel;       target->env = 0.f;    target->relStep = 0.f;
+    target->loop = loop;
+    target->vel = vel;
+    target->lfoHold = rng.nextFloat() * 2.f - 1.f;
+
+    // retrigger: keyboard / audition voices follow the Retrigger rate while held; grid hits use the cell's count
+    if (lane < 0)
+    {
+        const int idx = (int) pRetrig->load();
+        if (idx > 0)
+        {
+            const double interval = 60.0 / currentBpm * kRetrigBeats[juce::jlimit (0, 3, idx - 1)] * hostSampleRate;
+            if (interval >= 64.0) { target->retrigInterval = interval; target->retrigLeft = -1; }
+        }
+    }
+    else if (retrig > 1 && stepLenSamples > 0.0)
+    {
+        const double interval = stepLenSamples / (double) retrig;
+        if (interval >= 64.0)
+        {
+            target->retrigInterval = interval;
+            target->retrigLeft = retrig - 1;
+            target->retrigDecay = 0.9f;
+        }
+    }
 }
 
 void SliceSamplerProcessor::triggerCell (int lane, const Cell& c)
@@ -327,7 +469,7 @@ void SliceSamplerProcessor::triggerCell (int lane, const Cell& c)
 
     startVoice (c.slot, idx, -1, c.vel,
                 slots[(size_t) c.slot].slices[(size_t) idx].pitch + pSamplePitch[c.slot]->load() + (float) c.semis,
-                lane);
+                lane, c.retrig, c.rev);
 }
 
 void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int start, int num)
@@ -336,6 +478,21 @@ void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int sta
 
     const float gain    = juce::Decibels::decibelsToGain (pGain->load());
     const float atkStep = 1.0f / (float) juce::jmax (1.0, pAttack->load() * 0.001 * hostSampleRate);
+
+    // filter + LFO settings (shared by all voices)
+    const int   fType    = (int) pFType->load();                   // 0 off, 1 low-pass, 2 high-pass, 3 band-pass
+    const float baseCut  = pFCutoff->load();
+    const float res      = pFRes->load();
+    const float k        = 1.0f / (0.5f + res * res * 7.5f);      // 1/Q
+    const int   lfoDest  = (int) pLfoDest->load();                 // 0 off, 1 filter, 2 pitch, 3 amp, 4 pan
+    const int   lfoShape = (int) pLfoShape->load();
+    const float lfoDepth = pLfoDepth->load();
+    const int   lfoSync  = (int) pLfoSync->load();
+    const double lfoHz   = lfoSync > 0 ? (currentBpm / 60.0) / kLfoBeats[juce::jlimit (0, 4, lfoSync - 1)]
+                                       : (double) pLfoRate->load();
+    const double lfoInc  = lfoHz * kCtl / hostSampleRate;          // phase advance per control update
+    const double piOverSr = juce::MathConstants<double>::pi / hostSampleRate;
+    const float maxCut   = (float) (0.45 * hostSampleRate);
 
     float* oL = out.getWritePointer (0, start);
     float* oR = out.getNumChannels() > 1 ? out.getWritePointer (1, start) : nullptr;
@@ -350,21 +507,96 @@ void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int sta
 
         const float* sL = sd.buffer.getReadPointer (0);
         const float* sR = sd.buffer.getReadPointer (1);
-        const double inc = (sd.sampleRate / hostSampleRate) * v.ratio;
-        const float fadeLen = (float) (48.0 * inc);    // tiny fade at the slice end to avoid clicks
+        const double baseInc = (sd.sampleRate / hostSampleRate) * v.ratio;
+        const double dir = v.reverse ? -1.0 : 1.0;
+
+        double inc = baseInc;
+        float ampMod = 1.f, gL = 1.f, gR = 1.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+
+        auto svf = [&] (float x, int ch)
+        {
+            const float v3 = x - v.ic2[ch];
+            const float v1 = a1 * v.ic1[ch] + a2 * v3;
+            const float v2 = v.ic2[ch] + a2 * v.ic1[ch] + a3 * v3;
+            v.ic1[ch] = 2.f * v1 - v.ic1[ch];
+            v.ic2[ch] = 2.f * v2 - v.ic2[ch];
+            return fType == 1 ? v2 : (fType == 2 ? x - k * v1 - v2 : k * v1);
+        };
 
         for (int i = 0; i < num; ++i)
         {
-            if (v.pos >= v.end)
+            // ---- control-rate update: LFO value, pitch, amp, pan, filter coefficients
+            if (v.ctlCount <= 0)
+            {
+                v.ctlCount = kCtl;
+                float lfo = 0.f;
+                if (lfoDest != 0)
+                {
+                    lfo = lfoValue (lfoShape, v.lfoPhase, v.lfoHold);
+                    v.lfoPhase += lfoInc;
+                    if (v.lfoPhase >= 1.0)
+                    {
+                        v.lfoPhase -= std::floor (v.lfoPhase);
+                        v.lfoHold = rng.nextFloat() * 2.f - 1.f;
+                    }
+                }
+                const float mod = lfo * lfoDepth;
+
+                inc = lfoDest == 2 ? baseInc * std::pow (2.0, (double) mod) : baseInc;     // +/- 12 semitones at full depth
+                ampMod = lfoDest == 3 ? 1.f - lfoDepth * 0.5f * (1.f - lfo) : 1.f;          // tremolo
+                if (lfoDest == 4)
+                {
+                    const float ang = (mod + 1.f) * 0.25f * juce::MathConstants<float>::pi;
+                    gL = std::cos (ang) * 1.41421356f;
+                    gR = std::sin (ang) * 1.41421356f;
+                }
+                else { gL = gR = 1.f; }
+
+                if (fType != 0)
+                {
+                    float fc = baseCut;
+                    if (lfoDest == 1) fc *= std::pow (2.f, mod * 3.f);                      // +/- 3 octaves at full depth
+                    fc = juce::jlimit (20.f, maxCut, fc);
+                    const float g = (float) std::tan (piOverSr * (double) fc);
+                    a1 = 1.f / (1.f + g * (g + k));
+                    a2 = g * a1;
+                    a3 = g * a2;
+                }
+            }
+            --v.ctlCount;
+
+            // ---- reached the end of the region?
+            if (v.reverse ? (v.pos < v.start) : (v.pos >= v.end))
             {
                 if (v.loop)
                 {
-                    v.pos -= (v.end - v.start);
-                    if (v.pos < v.start || v.pos >= v.end) v.pos = v.start;
+                    v.pos += v.reverse ? (v.end - v.start) : -(v.end - v.start);
+                    if (v.pos < v.start || v.pos >= v.end) v.pos = v.reverse ? v.end - 1.0 : v.start;
                 }
                 else { v.active = false; break; }
             }
 
+            // ---- retrigger: jump back to the start, crossfading from where we were
+            if (v.retrigInterval > 0.0)
+            {
+                v.retrigClock += 1.0;
+                if (v.retrigClock >= v.retrigInterval)
+                {
+                    v.retrigClock -= v.retrigInterval;
+                    if (v.retrigLeft == 0)
+                        v.retrigInterval = 0.0;
+                    else
+                    {
+                        v.xPos = v.pos;
+                        v.xFade = (int) kXfade;
+                        v.pos = v.reverse ? v.end - 1.0 : v.start;
+                        v.vel *= v.retrigDecay;
+                        if (v.retrigLeft > 0) --v.retrigLeft;
+                    }
+                }
+            }
+
+            // ---- envelope
             if (v.releasing)
             {
                 v.env -= v.relStep;
@@ -373,19 +605,38 @@ void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int sta
             else if (v.env < 1.f)
                 v.env = juce::jmin (1.f, v.env + atkStep);
 
-            const int   i0 = juce::jmin ((int) v.pos, total - 1);
+            // ---- read the sample (linear interpolation)
+            const int   i0 = juce::jlimit (0, total - 1, (int) v.pos);
             const int   i1 = juce::jmin (i0 + 1, total - 1);
-            const float f  = (float) (v.pos - i0);
-            const float l  = sL[i0] + f * (sL[i1] - sL[i0]);
-            const float r  = sR[i0] + f * (sR[i1] - sR[i0]);
+            const float f  = (float) (v.pos - std::floor (v.pos));
+            float l = sL[i0] + f * (sL[i1] - sL[i0]);
+            float r = sR[i0] + f * (sR[i1] - sR[i0]);
 
-            const float endFade = v.loop ? 1.f : juce::jmin (1.f, (float) (v.end - v.pos) / fadeLen);
-            const float g = v.env * endFade * v.vel * gain;
+            if (v.xFade > 0)
+            {
+                const float fr = (float) v.xFade / kXfade;                       // old position fades out
+                const int   j0 = juce::jlimit (0, total - 1, (int) v.xPos);
+                const int   j1 = juce::jmin (j0 + 1, total - 1);
+                const float jf = (float) (v.xPos - std::floor (v.xPos));
+                const float xl = sL[j0] + jf * (sL[j1] - sL[j0]);
+                const float xr = sR[j0] + jf * (sR[j1] - sR[j0]);
+                l = l * (1.f - fr) + xl * fr;
+                r = r * (1.f - fr) + xr * fr;
+                v.xPos += dir * inc;
+                --v.xFade;
+            }
 
-            oL[i] += l * g;
-            if (oR != nullptr) oR[i] += r * g;
+            if (fType != 0) { l = svf (l, 0); r = svf (r, 1); }
 
-            v.pos += inc;
+            const float fadeLen = juce::jmax (1.f, (float) (48.0 * inc));          // tiny fade at the region end
+            const float remaining = v.reverse ? (float) (v.pos - v.start) : (float) (v.end - v.pos);
+            const float endFade = v.loop ? 1.f : juce::jmin (1.f, remaining / fadeLen);
+            const float g = v.env * endFade * v.vel * gain * ampMod;
+
+            oL[i] += l * g * gL;
+            if (oR != nullptr) oR[i] += r * g * gR;
+
+            v.pos += dir * inc;
         }
     }
 }
@@ -420,6 +671,8 @@ bool SliceSamplerProcessor::loadFileIntoSlot (int slot, const juce::File& file)
         sd.buffer = std::move (tmp);
         sd.sampleRate = reader->sampleRate;
         sd.file = file;
+        sd.edits.clear();
+        sd.undo.clear();
         sd.slices.clear();
         sd.selected = 0;
         for (auto& v : voices) v.active = false;
@@ -440,6 +693,8 @@ void SliceSamplerProcessor::unloadSlot (int slot)
         for (auto& v : voices) v.active = false;
         sd.buffer.setSize (0, 0);
         sd.file = juce::File();
+        sd.edits.clear();
+        sd.undo.clear();
         sd.slices.clear();
         sd.selected = 0;
         commitLocked (slot);
@@ -591,6 +846,126 @@ void SliceSamplerProcessor::setSlicePitch (int index, float semitones)
     auto& sd = slots[(size_t) activeSlot.load()];
     if (index < 0 || index >= (int) sd.slices.size()) return;
     sd.slices[(size_t) index].pitch = juce::jlimit (-48.f, 48.f, semitones);
+}
+
+void SliceSamplerProcessor::setSliceReverse (int index, bool on)
+{
+    const juce::ScopedLock lock (dataLock);
+    auto& sd = slots[(size_t) activeSlot.load()];
+    if (index < 0 || index >= (int) sd.slices.size()) return;
+    sd.slices[(size_t) index].reverse = on;
+    ++sliceVersion;
+}
+
+void SliceSamplerProcessor::setSliceLoop (int index, bool on)
+{
+    const juce::ScopedLock lock (dataLock);
+    auto& sd = slots[(size_t) activeSlot.load()];
+    if (index < 0 || index >= (int) sd.slices.size()) return;
+    sd.slices[(size_t) index].loop = on;
+    ++sliceVersion;
+}
+
+//==============================================================================
+// Editing the sample itself
+//==============================================================================
+void SliceSamplerProcessor::pushUndo (int slot)
+{
+    auto& sd = slots[(size_t) slot];
+    UndoState u;
+    u.buffer.makeCopyOf (sd.buffer);
+    u.slices = getSlices (slot);
+    u.edits = sd.edits;
+    u.selected = sd.selected.load();
+    {
+        const juce::ScopedLock lock (dataLock);
+        for (int lane = 0; lane < numLanes; ++lane)
+            for (int step = 0; step < maxSteps; ++step)
+            {
+                const auto& c = grid[(size_t) lane][(size_t) step];
+                if (c.filled() && c.slot == slot) u.cells.push_back ({ lane, step, c });
+            }
+    }
+    sd.undo.push_back (std::move (u));
+    if (sd.undo.size() > 4) sd.undo.erase (sd.undo.begin());
+}
+
+bool SliceSamplerProcessor::applyEdit (int slot, char type, int a, int b, bool withUndo)
+{
+    if (slot < 0 || slot >= numSlots) return false;
+    auto& sd = slots[(size_t) slot];
+    const int n = sd.buffer.getNumSamples();
+    if (n == 0) return false;
+
+    a = juce::jlimit (0, n, a);
+    b = juce::jlimit (0, n, b);
+    if (b < a) std::swap (a, b);
+    const int len = b - a;
+    const int newN = type == 'c' ? len : n - len;
+    if (len < minSliceSamples || newN < minSliceSamples) return false;
+
+    if (withUndo) pushUndo (slot);
+
+    auto sl = getSlices (slot);
+    auto nb = editBuffer (sd.buffer, type, a, b, sl);
+
+    {
+        const juce::ScopedLock lock (dataLock);
+        for (auto& v : voices) v.active = false;
+        sd.buffer = std::move (nb);
+        sd.slices = std::move (sl);
+        if (sd.slices.empty())
+        {
+            Slice s;
+            s.start = 0; s.end = sd.buffer.getNumSamples(); s.key = getStartNote(); s.id = sd.nextId++;
+            sd.slices.push_back (s);
+        }
+        EditOp op;
+        op.type = type; op.a = a; op.b = b;
+        sd.edits.push_back (op);
+        commitLocked (slot);       // grid cells whose slice was cut away are removed here
+    }
+    ++loadCounter;
+    return true;
+}
+
+bool SliceSamplerProcessor::undoEdit()
+{
+    const int slot = activeSlot.load();
+    auto& sd = slots[(size_t) slot];
+    if (sd.undo.empty()) return false;
+
+    UndoState u = std::move (sd.undo.back());
+    sd.undo.pop_back();
+    {
+        const juce::ScopedLock lock (dataLock);
+        for (auto& v : voices) v.active = false;
+        sd.buffer = std::move (u.buffer);
+        sd.slices = std::move (u.slices);
+        sd.edits = std::move (u.edits);
+        sd.selected = u.selected;
+        for (auto& sc : u.cells)                       // bring back grid cells the edit removed
+        {
+            auto& c = grid[(size_t) sc.lane][(size_t) sc.step];
+            if (! c.filled()) c = sc.cell;
+        }
+        commitLocked (slot);
+        ++gridVersion;
+    }
+    ++loadCounter;
+    return true;
+}
+
+void SliceSamplerProcessor::previewRange (int slot, int start, int end, bool on)
+{
+    PreviewEvent ev;
+    ev.slot = slot; ev.on = on; ev.start = juce::jmax (0, start); ev.end = end;
+
+    int s1, n1, s2, n2;
+    previewFifo.prepareToWrite (1, s1, n1, s2, n2);
+    if (n1 > 0)      previewBuf[s1] = ev;
+    else if (n2 > 0) previewBuf[s2] = ev;
+    previewFifo.finishedWrite (n1 + n2);
 }
 
 //==============================================================================
@@ -863,10 +1238,16 @@ void SliceSamplerProcessor::getStateInformation (juce::MemoryBlock& dest)
         e->setAttribute ("path", slots[(size_t) i].file.getFullPathName());
         e->setAttribute ("selected", slots[(size_t) i].selected.load());
 
+        juce::StringArray edits;
+        for (auto& op : slots[(size_t) i].edits)
+            edits.add (juce::String::charToString ((juce::juce_wchar) op.type) + ":" + juce::String (op.a) + ":" + juce::String (op.b));
+        e->setAttribute ("edits", edits.joinIntoString (","));
+
         juce::StringArray parts;
         for (auto& s : getSlices (i))
             parts.add (juce::String (s.start) + ":" + juce::String (s.end) + ":" + juce::String (s.key)
-                       + ":" + juce::String (s.pitch, 3) + ":" + juce::String (s.id));
+                       + ":" + juce::String (s.pitch, 3) + ":" + juce::String (s.id)
+                       + ":" + juce::String (s.reverse ? 1 : 0) + ":" + juce::String (s.loop ? 1 : 0));
         e->setAttribute ("slices", parts.joinIntoString (","));
     }
 
@@ -878,7 +1259,8 @@ void SliceSamplerProcessor::getStateInformation (juce::MemoryBlock& dest)
             const auto& c = g[(size_t) lane][(size_t) step];
             if (c.filled())
                 cells.add (juce::String (lane) + ":" + juce::String (step) + ":" + juce::String (c.slot) + ":"
-                           + juce::String (c.sliceId) + ":" + juce::String (c.semis) + ":" + juce::String (c.vel, 3));
+                           + juce::String (c.sliceId) + ":" + juce::String (c.semis) + ":" + juce::String (c.vel, 3)
+                           + ":" + juce::String (c.retrig) + ":" + juce::String (c.rev ? 1 : 0));
         }
     xml->createNewChildElement ("GRID")->setAttribute ("cells", cells.joinIntoString (","));
 
@@ -890,11 +1272,12 @@ void SliceSamplerProcessor::setStateInformation (const void* data, int size)
     std::unique_ptr<juce::XmlElement> xml (getXmlFromBinary (data, size));
     if (xml == nullptr) return;
 
-    struct SlotState { int index, selected; juce::File file; juce::String slices; };
+    struct SlotState { int index, selected; juce::File file; juce::String slices, edits; };
     std::vector<SlotState> slotStates;
     for (auto* e : xml->getChildWithTagNameIterator ("SLOT"))
         slotStates.push_back ({ e->getIntAttribute ("index", -1), e->getIntAttribute ("selected", 0),
-                                juce::File (e->getStringAttribute ("path")), e->getStringAttribute ("slices") });
+                                juce::File (e->getStringAttribute ("path")), e->getStringAttribute ("slices"),
+                                e->getStringAttribute ("edits") });
 
     juce::String cellStr;
     if (auto* g = xml->getChildByName ("GRID")) cellStr = g->getStringAttribute ("cells");
@@ -908,17 +1291,28 @@ void SliceSamplerProcessor::setStateInformation (const void* data, int size)
     for (auto& st : slotStates)
     {
         if (st.index < 0 || st.index >= numSlots || ! st.file.existsAsFile()) continue;
-        if (! loadFileIntoSlot (st.index, st.file) || st.slices.isEmpty()) continue;
+        if (! loadFileIntoSlot (st.index, st.file)) continue;
+
+        // replay crops / cuts so the audio matches the saved slice positions
+        for (auto& tok : juce::StringArray::fromTokens (st.edits, ",", ""))
+        {
+            auto p = juce::StringArray::fromTokens (tok, ":", "");
+            if (p.size() == 3 && p[0].isNotEmpty())
+                applyEdit (st.index, (char) p[0][0], p[1].getIntValue(), p[2].getIntValue(), false);
+        }
+
+        if (st.slices.isEmpty()) continue;
 
         std::vector<Slice> v;
         for (auto& tok : juce::StringArray::fromTokens (st.slices, ",", ""))
         {
             auto p = juce::StringArray::fromTokens (tok, ":", "");
-            if (p.size() == 5)
+            if (p.size() >= 5)
             {
                 Slice s;
                 s.start = p[0].getIntValue(); s.end = p[1].getIntValue(); s.key = p[2].getIntValue();
                 s.pitch = p[3].getFloatValue(); s.id = p[4].getIntValue();
+                if (p.size() >= 7) { s.reverse = p[5].getIntValue() != 0; s.loop = p[6].getIntValue() != 0; }
                 v.push_back (s);
             }
         }
@@ -934,12 +1328,13 @@ void SliceSamplerProcessor::setStateInformation (const void* data, int size)
     for (auto& tok : juce::StringArray::fromTokens (cellStr, ",", ""))
     {
         auto p = juce::StringArray::fromTokens (tok, ":", "");
-        if (p.size() != 6) continue;
+        if (p.size() < 6) continue;
         const int lane = p[0].getIntValue(), step = p[1].getIntValue();
         if (lane < 0 || lane >= numLanes || step < 0 || step >= maxSteps) continue;
         Cell c;
         c.slot = p[2].getIntValue(); c.sliceId = p[3].getIntValue();
         c.semis = p[4].getIntValue(); c.vel = p[5].getFloatValue();
+        if (p.size() >= 8) { c.retrig = juce::jlimit (1, 8, p[6].getIntValue()); c.rev = p[7].getIntValue() != 0; }
         g[(size_t) lane][(size_t) step] = c;
     }
     setGrid (g);

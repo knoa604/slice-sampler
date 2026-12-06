@@ -8,8 +8,10 @@
 //   Shift-click a filled cell        -> overwrite it with the slice selected in the waveform
 //   drag a cell onto another cell    -> move it (Alt/Option-drag = copy)
 //   right-click / Cmd-click          -> clear the cell        (Delete/Backspace clears the selected cell)
-//   mouse wheel on a cell            -> step pitch +/- 1 semitone (Shift+wheel = velocity)
+//   mouse wheel on a cell            -> step pitch +/- 1 semitone (Shift+wheel = velocity, Alt+wheel = retrigger)
 //   Up / Down arrow                  -> step pitch of the selected cell
+//   Left / Right arrow               -> retrigger count (repeats the slice 1..8 times inside the step)
+//   R                                -> reverse / un-reverse the selected cell
 //   click a lane label               -> choose the lane the generator writes to
 class GridView : public juce::Component, private juce::Timer
 {
@@ -31,7 +33,7 @@ private:
     void timerCallback() override;
     bool cellAt (int x, int y, int& lane, int& step) const;
     juce::Rectangle<float> cellRect (int lane, int step) const;
-    void nudgeCell (int lane, int step, int semisDelta, float velDelta);
+    void nudgeCell (int lane, int step, int semisDelta, float velDelta, int retrigDelta = 0, bool flipReverse = false);
 
     SliceSamplerProcessor& proc;
     int selLane = 0, selStep = -1;

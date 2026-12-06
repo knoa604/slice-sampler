@@ -16,13 +16,15 @@ public:
 
     // A slice is an independent region of one sample. `id` is stable, so grid cells keep pointing
     // at the right slice when slices are trimmed, reordered or re-pitched.
-    struct Slice { int start = 0, end = 0, key = -1; float pitch = 0.f; int id = -1; };
+    struct Slice { int start = 0, end = 0, key = -1; float pitch = 0.f; int id = -1; bool reverse = false, loop = false; };
 
     // One grid cell: which slice plays, plus per-step pitch (semitones) and velocity.
     struct Cell
     {
         int slot = -1, sliceId = -1, semis = 0;
         float vel = 1.f;
+        int retrig = 1;          // 1 = off, 2..8 = repeat the slice this many times inside the step
+        bool rev = false;        // play this hit backwards
         bool filled() const { return slot >= 0 && sliceId >= 0; }
     };
     using Grid = std::array<std::array<Cell, maxSteps>, numLanes>;
@@ -79,6 +81,15 @@ public:
     void setSelected (int index);
     void setSlicePitch (int index, float semitones);
 
+    void setSliceReverse (int index, bool on);
+    void setSliceLoop (int index, bool on);
+
+    // ---- Editing the sample itself (undoable; recorded so it survives save/reload) ----
+    bool cropToRange (int start, int end) { return applyEdit (activeSlot.load(), 'c', start, end, true); }
+    bool cutRange (int start, int end)    { return applyEdit (activeSlot.load(), 'x', start, end, true); }
+    bool undoEdit();
+    bool canUndo() const { return ! slots[(size_t) activeSlot.load()].undo.empty(); }
+
     // ---- Key assignment (active slot) ----
     int  nextFreeKey() const;
     void assignKey (int sliceIndex, int note);         // swaps if another slice already owns the note
@@ -97,6 +108,7 @@ public:
 
     // ---- Audition from the UI (lock-free) ----
     void previewSlice (int slot, int sliceIndex, int extraSemis, bool on);
+    void previewRange (int slot, int start, int end, bool on);   // loops the section while on
 
     int exportSlices (const juce::File& parentFolder, juce::File& createdFolder);   // active slot
 
@@ -125,6 +137,17 @@ public:
 private:
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
+    struct EditOp { char type = 'c'; int a = 0, b = 0; };          // 'c' = crop to a..b, 'x' = cut a..b out
+    struct SavedCell { int lane = 0, step = 0; Cell cell; };
+    struct UndoState
+    {
+        juce::AudioBuffer<float> buffer;
+        std::vector<Slice> slices;
+        std::vector<EditOp> edits;
+        std::vector<SavedCell> cells;
+        int selected = 0;
+    };
+
     struct SlotData
     {
         juce::AudioBuffer<float> buffer;               // always stereo when loaded
@@ -135,18 +158,31 @@ private:
         std::atomic<int> numSlices { 0 };
         std::atomic<int> selected { 0 };
         int nextId = 1;
+        std::vector<EditOp> edits;                     // replayed when a project is reloaded
+        std::vector<UndoState> undo;
         SlotData() { for (auto& a : noteSlice) a.store (-1); }
     };
 
     struct Voice
     {
-        bool active = false, releasing = false, loop = false;
+        bool active = false, releasing = false, loop = false, reverse = false;
         int note = -1, slot = 0, slice = -1, lane = -1;    // lane >= 0: started by the grid
         double pos = 0.0, start = 0.0, end = 0.0, ratio = 1.0;
         float vel = 1.f, env = 0.f, relStep = 0.f;
+
+        // retrigger: restart the slice every `retrigInterval` samples (retrigLeft < 0 = until released)
+        double retrigInterval = 0.0, retrigClock = 0.0, xPos = 0.0;
+        int retrigLeft = 0, xFade = 0;
+        float retrigDecay = 1.f;
+
+        // per-voice effects state
+        float ic1[2] { 0.f, 0.f }, ic2[2] { 0.f, 0.f };    // filter
+        double lfoPhase = 0.0;
+        float lfoHold = 0.f;
+        int ctlCount = 0;
     };
 
-    struct PreviewEvent { int slot = 0, slice = 0, semis = 0; bool on = true; };
+    struct PreviewEvent { int slot = 0, slice = 0, semis = 0; bool on = true; int start = -1, end = -1; };
     struct SeqEvent { int offset = 0, lane = 0, step = 0; };
     static constexpr int maxSeqEvents = 256;
 
@@ -159,7 +195,12 @@ private:
 
     void handleMidi (const juce::MidiMessage&);
     void releaseNote (int note);
-    void startVoice (int slot, int sliceIdx, int note, float vel, float semis, int lane);
+    void startVoice (int slot, int sliceIdx, int note, float vel, float semis, int lane,
+                     int retrig = 1, bool cellReverse = false);
+    void startRegion (int slot, int sliceIdx, int start, int end, bool loop, bool reverse, int note,
+                      float vel, float semis, int lane, int retrig);
+    bool applyEdit (int slot, char type, int a, int b, bool withUndo);
+    void pushUndo (int slot);
     void triggerCell (int lane, const Cell&);
     void computeSequencerEvents (int numSamples, SeqEvent* out, int& count);
     void renderVoices (juce::AudioBuffer<float>&, int start, int num);
@@ -173,6 +214,10 @@ private:
     double hostSampleRate = 44100.0;
     double internalPpq = 0.0;
     bool internalActive = false;
+    bool seqWasRunning = false;
+    double currentBpm = 120.0;          // host tempo if there is one, else the internal tempo
+    double stepLenSamples = 0.0;
+    juce::Random rng;                   // audio thread only
 
     Voice voices[maxVoices];
     int stealIndex = 0;
@@ -182,8 +227,10 @@ private:
 
     std::atomic<float> *pGain, *pAttack, *pRelease, *pMode, *pChoke, *pStartNote, *pSens, *pBpm,
                        *pDivision, *pPlayMode, *pRoot, *pLoop, *pSwing, *pSteps, *pRate, *pSeqTempo,
-                       *pGridOn, *pLaneChoke;
+                       *pGridOn, *pLaneChoke, *pFType, *pFCutoff, *pFRes, *pLfoDest, *pLfoShape,
+                       *pLfoRate, *pLfoSync, *pLfoDepth, *pRetrig;
     std::atomic<float>* pSamplePitch[numSlots];
+    std::atomic<float>* pReverse[numSlots];
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SliceSamplerProcessor)
 };
