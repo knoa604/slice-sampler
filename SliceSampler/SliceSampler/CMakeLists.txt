@@ -38,14 +38,7 @@ target_sources(SliceSampler PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginProcessor.h
     Source/PluginEditor.cpp
-    Source/PluginEditor.h
-    Source/WaveformView.cpp
-    Source/WaveformView.h
-    Source/GridView.cpp
-    Source/GridView.h
-    Source/RhythmGenerator.cpp
-    Source/RhythmGenerator.h
-    Source/Look.h)
+    Source/PluginEditor.h)
 
 target_compile_definitions(SliceSampler PUBLIC
     JUCE_WEB_BROWSER=0
