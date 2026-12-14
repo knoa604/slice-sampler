@@ -1,7 +1,7 @@
 # SliceSampler (VST3 / Standalone / AU)
 
-Load up to four samples, slice them, pitch and process them, and arrange the slices in a 4-lane step grid -
-by hand or with rhythm algorithms.
+Load up to three samples, slice them, pick the slices you want into a bank per sample, and build a new loop
+from those banks - by hand or with rhythm algorithms. Pitch and process each slice (or each sample) on the way.
 
 ## Build
 CMake 3.22+ and a C++17 toolchain. JUCE 7.0.12 is downloaded automatically.
@@ -12,11 +12,35 @@ CMake 3.22+ and a C++17 toolchain. JUCE 7.0.12 is downloaded automatically.
 No compiler? Upload this folder to a GitHub repo - .github/workflows/build.yml builds the
 Windows + macOS VST3 for you (Actions tab -> download the artifact).
 
-## Samples (A-D) and lanes
-Click A / B / C / D to choose the active sample, then Load... (or drop a file on the waveform).
-Everything above the grid (waveform, slicing, key map, effects, keyboard) edits the active sample.
-**Lane A of the grid is sample A, lane B is sample B, and so on - a lane only ever holds and plays slices
-of its own sample.**
+## Samples (A, B, C), banks and the loop
+Click A / B / C to choose the active sample, then Load... (or drop a file on the waveform). Everything above the grid
+(waveform, slicing, key map, effects, keyboard) edits the active sample.
+
+The grid has two parts:
+- **Three bank rows, one per sample.** A bank is the set of slices of that sample that you want to use. It only ever
+  holds slices of its own sample, it is never played by the transport, and Generate never changes it.
+- **The LOOP lane** underneath: the new arrangement that actually plays. It can take slices from any bank.
+
+**Look:** each sample has its own colour family (A greens, B purples, C blues) and every slice is a shade of it.
+The waveform is an ombre: each transient starts with a little glow in its slice's colour, holds it, then melts into the
+colour of the next slice. The same colours are used for slice strips and grid cells, so you can see where a hit
+in the loop came from. (Selection and handles are coral pink; there is no yellow anywhere.)
+
+## Sample folder: Load, Folder, Prev, Next, Random
+Buttons at the top left:
+- **Load...** opens your sample folder (the last folder you loaded from, remembered between sessions and saved with the
+  project). Pick a file and it replaces the active sample; that file's folder becomes the sample folder. Dropping a
+  file on the waveform does the same.
+- **Folder...** sets the sample folder directly, without picking a file.
+- **Next** loads the next audio file in the folder onto the active sample (A, B or C), replacing what was there.
+  **Prev** goes backwards. Files are in natural name order (kick2 before kick10) and it wraps around at the ends.
+  If the loaded file isn't in the folder, Next starts at the first file and Prev at the last.
+- **Random** puts a random file from the folder onto every platter - a different file on each one whenever the folder
+  has at least three. Press it again for a new set.
+- If no folder is set yet, Next / Prev / Random use the folder of the loaded sample, or ask you to pick one.
+Only audio files directly inside the folder are used (wav, aiff, flac, ogg, mp3), not sub-folders.
+Replacing a sample re-detects its slices, so that sample's bank and any loop cells that used it are cleared (the other
+samples and their banks are untouched). Pick your slices after you've settled on the sample.
 
 ## Slicing + editing (per sample)
 - TRANSIENTS: Sensitivity (live re-detect while dragging) or Detect. BEAT GRID: BPM / Auto / division / Slice to grid.
@@ -43,9 +67,9 @@ Slices inside a cut disappear (with their grid cells); slices that straddle it s
 ## Playing from the keyboard (active sample)
 Chop: each slice plays from its assigned key (Learn key, Unassign, Reset map, Map start).
 Pitched: the selected slice plays chromatically around the Root note.
-**Mono / Poly** (next to Trigger, set per sample, default Mono): Mono plays one slice at a time - a new hit
-cuts whatever else that sample is playing (a 4 ms fade). Poly lets hits overlap. Other samples are unaffected,
-so lanes still play together. In Poly, looping grid hits still replace the previous loop in their lane.
+**Mono / Poly** (next to Trigger, default Mono): Mono plays one slice at a time - a new hit cuts the previous one
+(a 4 ms fade). The loop lane is one voice and the keyboard / auditions another, so playing a key or auditioning
+a slice doesn't cut the loop. Poly lets hits overlap (looping hits still replace the previous loop).
 
 ## Pitch
 - SAMPLE PITCH knob: transposes the whole active sample (-24..+24 st, automatable per sample).
@@ -78,31 +102,45 @@ FX scope and the playback/grid controls still are.
 in that lane or until the transport stops.
 
 ## The grid
-4 lanes x up to 32 steps. Each cell = a slice of that lane's sample + step pitch + velocity (+ reverse / repeats).
-- Click a lane label to make that sample active. Click an empty cell: place that sample's selected slice.
-- Click a filled cell: select it (the waveform jumps to that slice) + audition. Shift-click: overwrite it.
-- Drag a cell sideways to move it within its lane (Alt/Option-drag: copy). It can't leave its lane.
-- Right-click / Cmd-click: clear. Wheel over a cell: pitch +/-1 st (Shift+wheel: velocity, Alt+wheel: repeats).
+**Banks (rows A, B, C)** - 32 cells each:
+- Click a row label to make that sample active.
+- Select a slice in the waveform, then click an empty cell in that sample's bank row to add it (a bank never holds the
+  same slice twice). "Bank all" puts every slice of the active sample in its bank (the first 32).
+- Click a filled cell: select it (the waveform jumps to that slice) + audition.
+- Drag a bank cell: within its bank it moves (reorders - the order is the order the generator's "In order" uses).
+  Drag it onto the loop lane to copy it there; the bank keeps it. Right-click / Cmd-click removes it from the bank.
+
+**Loop lane** - the steps that play (Steps: 1-32). Each cell = a slice + pitch + velocity (+ reverse / repeats):
+- Click an empty cell: place the slice selected in the waveform (it is added to its bank if it isn't there yet).
+  Click a filled cell: select + audition. Shift-click: overwrite it with the selected slice.
+- Drag a cell sideways to move it (Alt/Option-drag: copy). Right-click / Cmd-click or Delete clears it.
+- Wheel over a cell: pitch +/-1 st (Shift+wheel: velocity, Alt+wheel: repeats).
   Select a cell, then Up/Down = pitch, Left/Right = repeat count (1-8, shown as "x3"), R = reverse (shown as "R").
-- Play runs the grid on its own clock (Tempo). When your DAW is playing, the grid follows its tempo and position.
+- Filled cells show a mini waveform of their slice (scaled to the hit's velocity), mirrored when the hit plays
+  backwards and repeated when it has a repeat count.
+- Play runs the loop on its own clock (Tempo). When your DAW is playing, the loop follows its tempo and position.
   Steps (1-32), Rate (1/4..1/32), Swing, Grid on/off.
 
 ## Generating patterns
-Choose an algorithm, press Generate (Reroll = new seed + generate). Each lane is filled from its own sample's slices.
-Target "Selected lane" = the active sample's lane; "All lanes" fills every lane that has a sample loaded
-(lane 1 gets the full pattern, later lanes thinner, shifted versions).
+Generate builds the **loop lane** from the **banks**: it only uses the slices you picked, it only writes to the loop
+lane, and your banks are never touched - so you can keep pressing Generate / Reroll until you like what you hear.
+If the banks are empty it tells you to pick some first.
+Choose an algorithm, press Generate (Reroll = new seed + generate):
 - Euclidean (Bjorklund) - E(3,8) = tresillo, E(5,8) = cinquillo...
 - Pattern library - four-on-the-floor, backbeat, offbeat 8ths, tresillo, cinquillo, son / rumba / bossa nova clave,
   shiko, gahu, soukous.
-- Cellular automaton - Wolfram rules 30, 90, 110, 45, 150, 18 (each lane = the next generation).
+- Cellular automaton - Wolfram rules 30, 90, 110, 45, 150, 18.
 - Probability (metric) - N random steps favouring strong beats (or offbeats / flat).
 - Number sequences - Thue-Morse, Fibonacci word, golden-ratio spacing.
-Rotate shifts the pattern; Variation randomly flips a few steps. Order picks which slice goes in each hit:
-in order, reverse, ping-pong, random, random walk, stutter, original position (each slice stays near where it
-sat in its source loop). Generate replaces the lane(s) it writes to.
+Rotate shifts the pattern; Variation randomly flips a few steps. **Order** decides which banked slice goes on each hit
+(the pool is bank A left to right, then B, then C): in order, reverse, ping-pong, random, random walk, stutter, or
+original position (each hit takes the banked slice that sat nearest the same point of its source loop, taking turns
+between the samples).
+Clear loop empties the loop lane. Clear bank empties the active sample's bank. Whatever Generate makes can be edited
+by hand afterwards.
 
 ## Export
 Export slices... asks for a location, then creates a new folder there named "<sample>_slices" (never reusing an
 existing one - repeats become "<sample>_slices (2)") and writes the active sample's slices into it as 24-bit WAVs.
-Everything (samples, edits, slices, keys, pitches, effects, grid) is saved with your DAW project; samples are stored
+Everything (samples, edits, slices, keys, pitches, effects, banks, loop) is saved with your DAW project; samples are stored
 as file paths, so keep the audio files where they are.

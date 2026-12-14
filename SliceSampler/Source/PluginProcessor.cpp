@@ -13,6 +13,25 @@ namespace
     constexpr int   kCtl    = 16;      // filter + LFO are updated every 16 samples
     constexpr float kXfade  = 64.f;    // retrigger crossfade length in samples
 
+    juce::PropertiesFile::Options settingsOptions()
+    {
+        juce::PropertiesFile::Options o;
+        o.applicationName = "SliceSampler";
+        o.filenameSuffix = ".settings";
+        o.folderName = "SliceSampler";
+        o.osxLibrarySubFolder = "Application Support";
+        o.storageFormat = juce::PropertiesFile::storeAsXML;
+        return o;
+    }
+
+    struct NaturalNameOrder
+    {
+        static int compareElements (const juce::File& a, const juce::File& b)
+        {
+            return a.getFileName().compareNatural (b.getFileName());      // kick2 before kick10
+        }
+    };
+
     float lfoValue (int shape, double p, float hold)
     {
         switch (shape)
@@ -143,9 +162,9 @@ juce::AudioProcessorValueTreeState::ParameterLayout SliceSamplerProcessor::creat
         const String letter = String::charToString ((juce_wchar) ('A' + i));
         l.add (std::make_unique<AudioParameterChoice> (ParameterID { "fxScope" + String (i), 1 }, "FX scope " + letter,
                StringArray { "Per slice", "Per sample" }, 0));
-        l.add (std::make_unique<AudioParameterChoice> (ParameterID { "poly" + String (i), 1 }, "Voices " + letter,
-               StringArray { "Mono", "Poly" }, 0));
     }
+    l.add (std::make_unique<AudioParameterChoice> (ParameterID { "poly", 1 }, "Voices",
+           StringArray { "Mono", "Poly" }, 0));
     return l;
 }
 
@@ -171,12 +190,18 @@ SliceSamplerProcessor::SliceSamplerProcessor()
     pRate      = apvts.getRawParameterValue ("rate");
     pSeqTempo  = apvts.getRawParameterValue ("seqTempo");
     pGridOn    = apvts.getRawParameterValue ("gridOn");
+    {
+        juce::PropertiesFile props (settingsOptions());
+        const juce::File saved (props.getValue ("sampleFolder"));
+        if (saved.isDirectory()) sampleFolder = saved;
+    }
+
     for (int i = 0; i < numSlots; ++i)
     {
         pReverse[i] = apvts.getRawParameterValue ("reverse" + juce::String (i));
         pFxScope[i] = apvts.getRawParameterValue ("fxScope" + juce::String (i));
-        pPoly[i]    = apvts.getRawParameterValue ("poly" + juce::String (i));
     }
+    pPoly = apvts.getRawParameterValue ("poly");
     for (int i = 0; i < numSlots; ++i)
         pSamplePitch[i] = apvts.getRawParameterValue ("pitch" + juce::String (i));
 }
@@ -353,7 +378,7 @@ void SliceSamplerProcessor::computeSequencerEvents (int n, SeqEvent* out, int& c
     const long long sFirst = (long long) std::floor (ppq0 * spb) - 1;
     const long long sLast  = (long long) std::floor (ppq1 * spb) + 1;
 
-    for (long long s = sFirst; s <= sLast && count + numLanes <= maxSeqEvents; ++s)
+    for (long long s = sFirst; s <= sLast && count + 1 <= maxSeqEvents; ++s)
     {
         const double t = ((double) s + ((s & 1) ? swing : 0.0)) / spb;
         if (t < ppq0 || t >= ppq1) continue;
@@ -361,9 +386,8 @@ void SliceSamplerProcessor::computeSequencerEvents (int n, SeqEvent* out, int& c
         const int step = (int) (((s % len) + len) % len);
         const int offset = juce::jlimit (0, juce::jmax (0, n - 1), (int) ((t - ppq0) / ppqPerSample));
 
-        for (int lane = 0; lane < numLanes; ++lane)
-            if (grid[(size_t) lane][(size_t) step].filled())
-                out[count++] = { offset, lane, step };
+        if (grid[(size_t) outLane][(size_t) step].filled())      // lanes 0..2 are banks: never played by the grid
+            out[count++] = { offset, outLane, step };
     }
 
     const long long sNow = (long long) std::floor (ppq0 * spb);
@@ -456,11 +480,12 @@ void SliceSamplerProcessor::startRegion (int slot, int sliceIdx, int start, int 
     if (sd.buffer.getNumSamples() == 0 || end - start < 2) return;
 
     const float fastRelease = 1.0f / (float) (0.004 * hostSampleRate);
-    if (pPoly[slot]->load() < 0.5f)
+    if (pPoly->load() < 0.5f)
     {
-        // MONO (the default): one slice at a time per sample - a new hit cuts whatever else that sample is playing
+        // MONO (the default): one slice at a time. The loop lane is one voice (whichever sample the slice comes from)
+        // and the keyboard / auditions are another, so playing a key doesn't cut the loop.
         for (auto& v : voices)
-            if (v.active && ! v.releasing && v.slot == slot) { v.releasing = true; v.relStep = fastRelease; }
+            if (v.active && ! v.releasing && ((v.lane >= 0) == (lane >= 0))) { v.releasing = true; v.relStep = fastRelease; }
     }
     else if (lane >= 0 && loop)
     {
@@ -789,6 +814,68 @@ void SliceSamplerProcessor::unloadSlot (int slot)
 }
 
 //==============================================================================
+// Sample folder
+//==============================================================================
+void SliceSamplerProcessor::setSampleFolder (const juce::File& folder)
+{
+    if (! folder.isDirectory()) return;
+    sampleFolder = folder;
+
+    juce::PropertiesFile props (settingsOptions());
+    props.setValue ("sampleFolder", folder.getFullPathName());
+    props.saveIfNeeded();
+}
+
+juce::Array<juce::File> SliceSamplerProcessor::listSampleFiles() const
+{
+    juce::Array<juce::File> files;
+    if (sampleFolder.isDirectory())
+        files = sampleFolder.findChildFiles (juce::File::findFiles | juce::File::ignoreHiddenFiles, false,
+                                             "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3");
+    NaturalNameOrder order;
+    files.sort (order);
+    return files;
+}
+
+bool SliceSamplerProcessor::loadNeighbourFile (int slot, int direction)
+{
+    if (slot < 0 || slot >= numSlots) return false;
+    const auto files = listSampleFiles();
+    const int n = files.size();
+    if (n == 0) return false;
+
+    const int current = files.indexOf (slots[(size_t) slot].file);        // -1 if the loaded file isn't in the folder
+    if (current >= 0 && n == 1) return false;                              // nothing else to step to
+
+    const int step = direction >= 0 ? 1 : -1;
+    int idx = current < 0 ? (step > 0 ? 0 : n - 1) : (current + step + n) % n;
+
+    for (int tries = 0; tries < n; ++tries)                                // skip files that can't be read
+    {
+        if (loadFileIntoSlot (slot, files[idx])) return true;
+        idx = (idx + step + n) % n;
+    }
+    return false;
+}
+
+int SliceSamplerProcessor::loadRandomSamples()
+{
+    auto files = listSampleFiles();
+    const int n = files.size();
+    if (n == 0) return 0;
+
+    juce::Random random;                                                   // seeded from the clock
+    for (int i = n - 1; i > 0; --i) files.swap (i, random.nextInt (i + 1));    // shuffle
+
+    // deal one file to each platter (different files when the folder has enough, repeats when it doesn't)
+    int loaded = 0;
+    for (int slot = 0; slot < numSlots; ++slot)
+        for (int attempt = 0; attempt < n; ++attempt)
+            if (loadFileIntoSlot (slot, files[(slot + attempt) % n])) { ++loaded; break; }
+    return loaded;
+}
+
+//==============================================================================
 // Slices
 //==============================================================================
 int SliceSamplerProcessor::findSliceById (int slot, int id) const
@@ -804,7 +891,7 @@ void SliceSamplerProcessor::pruneGridLocked()
     bool changed = false;
     for (int laneIdx = 0; laneIdx < numLanes; ++laneIdx)
         for (auto& c : grid[(size_t) laneIdx])
-            if (c.filled() && (c.slot != laneIdx                           // lane N only plays sample N
+            if (c.filled() && ((laneIdx != outLane && c.slot != laneIdx)   // bank N only holds slices of sample N
                                || c.slot >= numSlots
                                || slots[(size_t) c.slot].buffer.getNumSamples() == 0
                                || findSliceById (c.slot, c.sliceId) < 0))
@@ -1336,7 +1423,7 @@ void SliceSamplerProcessor::setGrid (const Grid& g)
 void SliceSamplerProcessor::setCell (int lane, int step, const Cell& c)
 {
     if (lane < 0 || lane >= numLanes || step < 0 || step >= maxSteps) return;
-    if (c.filled() && c.slot != lane) return;                              // lane N only plays sample N
+    if (c.filled() && lane != outLane && c.slot != lane) return;           // bank N only holds slices of sample N
     const juce::ScopedLock lock (dataLock);
     grid[(size_t) lane][(size_t) step] = c;
     ++gridVersion;
@@ -1350,6 +1437,7 @@ void SliceSamplerProcessor::getStateInformation (juce::MemoryBlock& dest)
     auto state = apvts.copyState();
     std::unique_ptr<juce::XmlElement> xml (state.createXml());
     xml->setAttribute ("activeSlot", activeSlot.load());
+    xml->setAttribute ("sampleFolder", sampleFolder.getFullPathName());
 
     for (int i = 0; i < numSlots; ++i)
     {
@@ -1406,6 +1494,8 @@ void SliceSamplerProcessor::setStateInformation (const void* data, int size)
     juce::String cellStr;
     if (auto* g = xml->getChildByName ("GRID")) cellStr = g->getStringAttribute ("cells");
     const int active = xml->getIntAttribute ("activeSlot", 0);
+    const juce::File savedFolder (xml->getStringAttribute ("sampleFolder"));
+    if (savedFolder.isDirectory()) sampleFolder = savedFolder;
 
     xml->deleteAllChildElementsWithTagName ("SLOT");
     xml->deleteAllChildElementsWithTagName ("GRID");

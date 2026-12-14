@@ -2,7 +2,14 @@
 #include "Look.h"
 #include <cmath>
 
-using Cell = SliceSamplerProcessor::Cell;
+using Cell  = SliceSamplerProcessor::Cell;
+using Slice = SliceSamplerProcessor::Slice;
+
+namespace
+{
+    constexpr int kOut   = SliceSamplerProcessor::outLane;
+    constexpr int kBanks = SliceSamplerProcessor::numSlots;
+}
 
 GridView::GridView (SliceSamplerProcessor& p) : proc (p)
 {
@@ -10,7 +17,7 @@ GridView::GridView (SliceSamplerProcessor& p) : proc (p)
     startTimerHz (30);
 }
 
-int GridView::getSelectedLane() const { return proc.getActiveSlot(); }
+int GridView::getActiveBank() const { return proc.getActiveSlot(); }
 
 void GridView::timerCallback()
 {
@@ -23,56 +30,180 @@ void GridView::timerCallback()
     }
 }
 
+//==============================================================================
+// Geometry: three thin bank rows (32 slots each), then step numbers + the loop lane (one column per step)
+//==============================================================================
+float GridView::loopTop() const  { return (float) kBanks * bankRowH + gapH + stepHeaderH; }
+float GridView::loopRowH() const { return juce::jmax (24.f, (float) getHeight() - loopTop() - 2.f); }
+
 juce::Rectangle<float> GridView::cellRect (int lane, int step) const
 {
-    const int steps = proc.getNumSteps();
-    const float cw = ((float) getWidth() - labelW) / (float) steps;
-    const float lh = ((float) getHeight() - headerH) / (float) SliceSamplerProcessor::numLanes;
-    return { labelW + step * cw + 1.f, headerH + lane * lh + 1.f, cw - 2.f, lh - 2.f };
+    if (lane == kOut)
+    {
+        const float cw = ((float) getWidth() - labelW) / (float) proc.getNumSteps();
+        return { labelW + (float) step * cw + 1.f, loopTop() + 1.f, cw - 2.f, loopRowH() - 2.f };
+    }
+    const float cw = ((float) getWidth() - labelW) / (float) bankCols;
+    return { labelW + (float) step * cw + 1.f, (float) lane * bankRowH + 1.f, cw - 2.f, bankRowH - 2.f };
 }
 
 bool GridView::cellAt (int x, int y, int& lane, int& step) const
 {
-    if ((float) x < labelW || (float) y < headerH) return false;
-    const int steps = proc.getNumSteps();
-    const float cw = ((float) getWidth() - labelW) / (float) steps;
-    const float lh = ((float) getHeight() - headerH) / (float) SliceSamplerProcessor::numLanes;
-    step = (int) (((float) x - labelW) / cw);
-    lane = (int) (((float) y - headerH) / lh);
-    return step >= 0 && step < steps && lane >= 0 && lane < SliceSamplerProcessor::numLanes;
+    if ((float) x < labelW) return false;
+    const float fx = (float) x - labelW, fy = (float) y;
+
+    if (fy < (float) kBanks * bankRowH)
+    {
+        lane = (int) (fy / bankRowH);
+        const float cw = ((float) getWidth() - labelW) / (float) bankCols;
+        step = (int) (fx / cw);
+        return lane >= 0 && lane < kBanks && step >= 0 && step < bankCols;
+    }
+    if (fy >= loopTop())
+    {
+        lane = kOut;
+        const int steps = proc.getNumSteps();
+        const float cw = ((float) getWidth() - labelW) / (float) steps;
+        step = (int) (fx / cw);
+        return step >= 0 && step < steps;
+    }
+    return false;
 }
 
+//==============================================================================
+// Mini waveform cache
+//==============================================================================
+const GridView::Peaks& GridView::peaksFor (int slot, int sliceId, int start, int end, int buckets)
+{
+    const auto key = std::make_tuple (slot, sliceId, start, end, buckets, proc.loadCounter.load());
+    const auto it = peakCache.find (key);
+    if (it != peakCache.end()) return it->second;
+    if (peakCache.size() > 600) peakCache.clear();
+
+    Peaks p ((size_t) buckets, { 0.f, 0.f });
+    const auto& buf = proc.getSample (slot);
+    const int n = buf.getNumSamples();
+
+    if (n > 0 && end > start && buf.getNumChannels() >= 2)
+    {
+        const float* L = buf.getReadPointer (0);
+        const float* R = buf.getReadPointer (1);
+        float peak = 0.f;
+
+        for (int b = 0; b < buckets; ++b)
+        {
+            const int a = start + (int) ((double) (end - start) * b / buckets);
+            const int e = juce::jmax (a + 1, start + (int) ((double) (end - start) * (b + 1) / buckets));
+            const int stride = juce::jmax (1, (e - a) / 64);          // cap the work per bucket
+            float lo = 0.f, hi = 0.f;
+            for (int i = a; i < e && i < n; i += stride)
+            {
+                const float m = 0.5f * (L[i] + R[i]);
+                lo = juce::jmin (lo, m);
+                hi = juce::jmax (hi, m);
+            }
+            p[(size_t) b] = { lo, hi };
+            peak = juce::jmax (peak, juce::jmax (-lo, hi));
+        }
+        if (peak > 1.0e-4f)
+            for (auto& q : p) { q.first /= peak; q.second /= peak; }
+    }
+    return peakCache.emplace (key, std::move (p)).first->second;
+}
+
+//==============================================================================
+// Painting
+//==============================================================================
 void GridView::paint (juce::Graphics& g)
 {
     g.fillAll (look::waveBg);
 
     const int steps = proc.getNumSteps();
     const auto grid = proc.getGrid();
-    std::vector<SliceSamplerProcessor::Slice> sl[SliceSamplerProcessor::numSlots];
-    for (int s = 0; s < SliceSamplerProcessor::numSlots; ++s) sl[s] = proc.getSlices (s);
-
-    const float cw = ((float) getWidth() - labelW) / (float) steps;
-    const float lh = ((float) getHeight() - headerH) / (float) SliceSamplerProcessor::numLanes;
+    std::vector<Slice> sl[kBanks];
+    for (int s = 0; s < kBanks; ++s) sl[s] = proc.getSlices (s);
+    const int activeSlot = proc.getActiveSlot();
     const int playStep = proc.playStep.load();
-    const int activeLane = proc.getActiveSlot();
 
-    // step numbers
-    g.setFont (juce::Font (10.f));
-    for (int i = 0; i < steps; ++i)
+    // one filled cell: tinted in its slice's colour, with the slice's waveform and small readable tags
+    auto drawCell = [&] (const juce::Rectangle<float>& r, const Cell& c, bool isLoop)
     {
-        g.setColour (i % 4 == 0 ? juce::Colours::white.withAlpha (0.7f) : look::dim.withAlpha (0.6f));
-        g.drawText (juce::String (i + 1), juce::Rectangle<float> (labelW + i * cw, 0.f, cw, headerH),
-                    juce::Justification::centred, false);
-    }
+        const auto& v = sl[juce::jlimit (0, kBanks - 1, c.slot)];
+        int idx = -1;
+        for (size_t k = 0; k < v.size(); ++k) if (v[k].id == c.sliceId) { idx = (int) k; break; }
+        const Slice* sp = idx >= 0 ? &v[(size_t) idx] : nullptr;
+        const auto col = idx >= 0 ? look::sliceColour (c.slot, idx) : look::slot (c.slot);
 
-    for (int lane = 0; lane < SliceSamplerProcessor::numLanes; ++lane)
+        g.setColour (col.withAlpha (isLoop ? 0.22f + 0.38f * c.vel : 0.30f));    // in the loop, velocity = tint strength
+        g.fillRoundedRectangle (r, 3.f);
+
+        if (sp != nullptr && sp->end > sp->start)
+        {
+            // sample, slice and cell reverse cancel in pairs, exactly as in playback
+            const bool backwards = isLoop && (((proc.isSampleReversed (c.slot) ? 1 : 0) ^ (sp->reverse ? 1 : 0) ^ (c.rev ? 1 : 0)) != 0);
+            const int reps = isLoop ? juce::jlimit (1, 8, c.retrig) : 1;          // a repeat count shows the slice repeated
+            const float repW = r.getWidth() / (float) reps;
+            const int buckets = juce::jmax (3, (int) repW);
+            const auto& pk = peaksFor (c.slot, c.sliceId, sp->start, sp->end, buckets);
+
+            const float midY = r.getCentreY();
+            const float amp = (isLoop ? 0.4f + 0.6f * c.vel : 1.f) * (r.getHeight() * 0.5f - 2.f);
+            const float colW = juce::jmax (1.f, repW / (float) buckets);
+
+            for (int rep = 0; rep < reps; ++rep)
+            {
+                const float x0 = r.getX() + (float) rep * repW;
+                g.setColour (col.brighter (0.7f).withAlpha (0.95f));
+                for (int b = 0; b < buckets; ++b)
+                {
+                    const auto& q = pk[(size_t) (backwards ? buckets - 1 - b : b)];
+                    const float x = x0 + repW * (float) b / (float) buckets;
+                    const float y1 = midY - q.second * amp, y2 = midY - q.first * amp;
+                    g.fillRect (x, y1, colW, juce::jmax (1.f, y2 - y1));
+                }
+                if (rep > 0)
+                {
+                    g.setColour (juce::Colours::white.withAlpha (0.35f));
+                    g.drawVerticalLine ((int) x0, r.getY() + 2.f, r.getBottom() - 2.f);
+                }
+            }
+        }
+
+        auto tag = [&] (const juce::String& text, bool right, bool bottom)
+        {
+            if (text.isEmpty()) return;
+            g.setFont (juce::Font (10.f, juce::Font::bold));
+            const float w = juce::jmin (r.getWidth() - 4.f, g.getCurrentFont().getStringWidthFloat (text) + 6.f);
+            if (w < 8.f) return;
+            const float x = right ? r.getRight() - w - 2.f : r.getX() + 2.f;
+            const float y = bottom ? r.getBottom() - 13.f : r.getY() + 1.f;
+            g.setColour (juce::Colours::black.withAlpha (0.55f));
+            g.fillRoundedRectangle (x, y, w, 12.f, 2.f);
+            g.setColour (juce::Colours::white);
+            g.drawText (text, juce::Rectangle<float> (x, y, w, 12.f), juce::Justification::centred, false);
+        };
+
+        tag (isLoop ? look::slotLetter (c.slot) + (idx >= 0 ? juce::String (idx + 1) : juce::String ("?"))
+                    : (idx >= 0 ? juce::String (idx + 1) : juce::String ("?")), false, false);
+
+        if (isLoop)
+        {
+            juce::String marks;
+            if (c.rev) marks += "R";
+            if (c.retrig > 1) marks += (marks.isEmpty() ? "" : " ") + juce::String ("x") + juce::String (c.retrig);
+            tag (marks, true, false);
+            if (c.semis != 0) tag ((c.semis > 0 ? "+" : "") + juce::String (c.semis), true, true);
+        }
+    };
+
+    // ---- the three banks ----
+    for (int lane = 0; lane < kBanks; ++lane)
     {
         const auto laneCol = look::slot (lane);
         const bool loaded = proc.isSlotLoaded (lane);
 
-        // lane label: the sample's letter + file name
-        const juce::Rectangle<float> lr (2.f, headerH + lane * lh + 1.f, labelW - 6.f, lh - 2.f);
-        g.setColour (lane == activeLane ? laneCol.withAlpha (0.30f) : juce::Colours::white.withAlpha (0.05f));
+        const juce::Rectangle<float> lr (2.f, (float) lane * bankRowH + 1.f, labelW - 6.f, bankRowH - 2.f);
+        g.setColour (lane == activeSlot ? laneCol.withAlpha (0.30f) : juce::Colours::white.withAlpha (0.05f));
         g.fillRoundedRectangle (lr, 3.f);
         g.setColour (loaded ? laneCol : look::dim.withAlpha (0.6f));
         g.setFont (juce::Font (15.f, juce::Font::bold));
@@ -82,39 +213,14 @@ void GridView::paint (juce::Graphics& g)
         g.drawText (loaded ? proc.getSlotName (lane) : juce::String ("(empty)"),
                     lr.withTrimmedLeft (24.f).reduced (1.f, 0.f), juce::Justification::centredLeft, true);
 
-        for (int step = 0; step < steps; ++step)
+        for (int step = 0; step < bankCols; ++step)
         {
             const auto r = cellRect (lane, step);
             const auto& c = grid[(size_t) lane][(size_t) step];
 
-            g.setColour (((step / 4) % 2 == 0) ? juce::Colour (0xff1c2026) : juce::Colour (0xff171a1f));
+            g.setColour (juce::Colours::white.withAlpha (0.035f));
             g.fillRoundedRectangle (r, 3.f);
-
-            if (c.filled())
-            {
-                int idx = -1;
-                const auto& v = sl[juce::jlimit (0, SliceSamplerProcessor::numSlots - 1, c.slot)];
-                for (size_t i = 0; i < v.size(); ++i) if (v[i].id == c.sliceId) { idx = (int) i; break; }
-
-                g.setColour (look::slot (c.slot).withAlpha (0.35f + 0.65f * c.vel));
-                g.fillRoundedRectangle (r, 3.f);
-
-                g.setColour (juce::Colours::black.withAlpha (0.85f));
-                g.setFont (juce::Font (juce::jmin (13.f, r.getHeight() * 0.5f), juce::Font::bold));
-                g.drawText (look::slotLetter (c.slot) + (idx >= 0 ? juce::String (idx + 1) : juce::String ("?")),
-                            r, juce::Justification::centred, false);
-
-                g.setFont (juce::Font (10.f));
-                if (c.semis != 0)
-                    g.drawText ((c.semis > 0 ? "+" : "") + juce::String (c.semis),
-                                r.reduced (3.f, 1.f), juce::Justification::bottomRight, false);
-
-                juce::String marks;
-                if (c.rev) marks += "R";
-                if (c.retrig > 1) marks += (marks.isEmpty() ? "" : " ") + juce::String ("x") + juce::String (c.retrig);
-                if (marks.isNotEmpty())
-                    g.drawText (marks, r.reduced (3.f, 1.f), juce::Justification::topLeft, false);
-            }
+            if (c.filled()) drawCell (r, c, false);
 
             if (lane == selLane && step == selStep)
             {
@@ -124,31 +230,108 @@ void GridView::paint (juce::Graphics& g)
         }
     }
 
-    // playhead
+    // ---- the loop lane ----
+    const float cw = ((float) getWidth() - labelW) / (float) steps;
+    const float stepTop = (float) kBanks * bankRowH + gapH;
+
+    g.setFont (juce::Font (10.f));
+    for (int i = 0; i < steps; ++i)
+    {
+        g.setColour (i % 4 == 0 ? juce::Colours::white.withAlpha (0.7f) : look::dim.withAlpha (0.6f));
+        g.drawText (juce::String (i + 1), juce::Rectangle<float> (labelW + (float) i * cw, stepTop, cw, stepHeaderH),
+                    juce::Justification::centred, false);
+    }
+
+    {
+        const juce::Rectangle<float> lr (2.f, loopTop() + 1.f, labelW - 6.f, loopRowH() - 2.f);
+        g.setColour (look::loopCol.withAlpha (0.14f));
+        g.fillRoundedRectangle (lr, 3.f);
+        g.setColour (look::loopCol);
+        g.setFont (juce::Font (15.f, juce::Font::bold));
+        g.drawText ("LOOP", lr.withHeight (lr.getHeight() * 0.6f), juce::Justification::centred, false);
+        g.setFont (juce::Font (10.f));
+        g.setColour (look::dim);
+        g.drawText ("plays", lr.withTrimmedTop (lr.getHeight() * 0.55f), juce::Justification::centredTop, false);
+    }
+
+    for (int step = 0; step < steps; ++step)
+    {
+        const auto r = cellRect (kOut, step);
+        const auto& c = grid[(size_t) kOut][(size_t) step];
+
+        g.setColour (((step / 4) % 2 == 0) ? juce::Colour (0xff1c2026) : juce::Colour (0xff171a1f));
+        g.fillRoundedRectangle (r, 3.f);
+        if (c.filled()) drawCell (r, c, true);
+
+        if (kOut == selLane && step == selStep)
+        {
+            g.setColour (juce::Colours::white);
+            g.drawRoundedRectangle (r, 3.f, 1.5f);
+        }
+    }
+
     if (playStep >= 0 && playStep < steps)
     {
         g.setColour (juce::Colours::white.withAlpha (0.12f));
-        g.fillRect (juce::Rectangle<float> (labelW + playStep * cw, headerH, cw, (float) getHeight() - headerH));
+        g.fillRect (juce::Rectangle<float> (labelW + (float) playStep * cw, loopTop(), cw, loopRowH()));
     }
 
-    // drag target (always inside the lane the cell came from)
-    if (dragActive && dragToStep >= 0 && dragToStep < steps)
+    // drag target
+    if (dragActive && dragToLane >= 0)
     {
         g.setColour (look::marker);
-        g.drawRoundedRectangle (cellRect (dragFromLane, dragToStep), 3.f, 2.f);
+        g.drawRoundedRectangle (cellRect (dragToLane, dragToStep), 3.f, 2.f);
     }
 }
 
+//==============================================================================
+// Bank helpers
+//==============================================================================
+int GridView::findInBank (const SliceSamplerProcessor::Grid& grid, int slot, int sliceId)
+{
+    for (int step = 0; step < bankCols; ++step)
+    {
+        const auto& c = grid[(size_t) slot][(size_t) step];
+        if (c.filled() && c.sliceId == sliceId) return step;
+    }
+    return -1;
+}
+
+void GridView::addToBank (int slot, int sliceId)
+{
+    const auto grid = proc.getGrid();
+    if (findInBank (grid, slot, sliceId) >= 0) return;
+
+    for (int step = 0; step < bankCols; ++step)
+        if (! grid[(size_t) slot][(size_t) step].filled())
+        {
+            Cell n;
+            n.slot = slot;
+            n.sliceId = sliceId;
+            proc.setCell (slot, step, n);
+            return;
+        }
+}
+
+void GridView::audition (int slot, int sliceIdx, int semis)
+{
+    previewSlot = slot;
+    previewSliceIdx = sliceIdx;
+    proc.previewSlice (slot, sliceIdx, semis, true);
+}
+
+//==============================================================================
+// Mouse + keys
+//==============================================================================
 void GridView::mouseDown (const juce::MouseEvent& e)
 {
     grabKeyboardFocus();
 
-    // lane label: pick that sample
+    // row label: pick that sample
     if ((float) e.x < labelW)
     {
-        const float lh = ((float) getHeight() - headerH) / (float) SliceSamplerProcessor::numLanes;
-        if ((float) e.y >= headerH)
-            proc.setActiveSlot (juce::jlimit (0, SliceSamplerProcessor::numLanes - 1, (int) (((float) e.y - headerH) / lh)));
+        if ((float) e.y < (float) kBanks * bankRowH)
+            proc.setActiveSlot (juce::jlimit (0, kBanks - 1, (int) ((float) e.y / bankRowH)));
         repaint();
         return;
     }
@@ -156,12 +339,13 @@ void GridView::mouseDown (const juce::MouseEvent& e)
     int lane, step;
     if (! cellAt (e.x, e.y, lane, step)) return;
     selLane = lane; selStep = step;
-    proc.setActiveSlot (lane);                         // a lane IS its sample, so the sample becomes the active one
+    const bool isLoop = lane == kOut;
+    if (! isLoop) proc.setActiveSlot (lane);           // a bank row IS its sample
 
     const auto grid = proc.getGrid();
     const Cell c = grid[(size_t) lane][(size_t) step];
 
-    // clear
+    // remove / clear
     if (e.mods.isPopupMenu() || e.mods.isCommandDown())
     {
         proc.setCell (lane, step, Cell());
@@ -169,20 +353,43 @@ void GridView::mouseDown (const juce::MouseEvent& e)
         return;
     }
 
-    // place this sample's selected slice
+    // empty cell (or Shift-click): use the slice currently selected in the waveform
     if (! c.filled() || e.mods.isShiftDown())
     {
-        const auto sl = proc.getSlices (lane);
-        const int sel = proc.getSelected (lane);
-        if (proc.isSlotLoaded (lane) && sel >= 0 && sel < (int) sl.size())
-        {
-            Cell n = c.filled() ? c : Cell();      // overwriting keeps the cell's pitch + velocity
-            n.slot = lane;
-            n.sliceId = sl[(size_t) sel].id;
-            proc.setCell (lane, step, n);
+        const int slot = isLoop ? proc.getActiveSlot() : lane;
+        const auto sl = proc.getSlices (slot);
+        const int sel = proc.getSelected (slot);
 
-            previewSlot = lane; previewSliceIdx = sel;
-            proc.previewSlice (previewSlot, previewSliceIdx, n.semis, true);
+        if (proc.isSlotLoaded (slot) && sel >= 0 && sel < (int) sl.size())
+        {
+            const int id = sl[(size_t) sel].id;
+
+            if (! isLoop)
+            {
+                const int existing = findInBank (grid, slot, id);          // a bank never holds the same slice twice
+                if (existing >= 0 && existing != step)
+                {
+                    selStep = existing;
+                    audition (slot, sel, 0);
+                }
+                else
+                {
+                    Cell n;
+                    n.slot = slot;
+                    n.sliceId = id;
+                    proc.setCell (lane, step, n);
+                    audition (slot, sel, 0);
+                }
+            }
+            else
+            {
+                addToBank (slot, id);                                       // the bank = the slices in use
+                Cell n = c.filled() ? c : Cell();                           // overwriting keeps pitch + velocity
+                n.slot = slot;
+                n.sliceId = id;
+                proc.setCell (lane, step, n);
+                audition (slot, sel, n.semis);
+            }
         }
         repaint();
         return;
@@ -195,14 +402,15 @@ void GridView::mouseDown (const juce::MouseEvent& e)
 
     if (idx >= 0)
     {
+        proc.setActiveSlot (c.slot);
         proc.setSelected (idx);
-        previewSlot = c.slot; previewSliceIdx = idx;
-        proc.previewSlice (previewSlot, previewSliceIdx, c.semis, true);
+        audition (c.slot, idx, isLoop ? c.semis : 0);
     }
 
     dragActive = true;
     dragFromLane = lane;
     dragFromStep = dragToStep = step;
+    dragToLane = -1;
     repaint();
 }
 
@@ -210,10 +418,14 @@ void GridView::mouseDrag (const juce::MouseEvent& e)
 {
     if (! dragActive) return;
 
-    // only the step matters: a cell can't leave its lane
-    const int steps = proc.getNumSteps();
-    const float cw = ((float) getWidth() - labelW) / (float) steps;
-    dragToStep = juce::jlimit (0, steps - 1, (int) (((float) e.x - labelW) / cw));
+    dragToLane = -1;
+    int lane, step;
+    if (cellAt (e.x, e.y, lane, step))
+    {
+        // bank -> its own bank (move) or the loop (copy); loop -> loop (move). Nothing else is allowed.
+        const bool ok = dragFromLane == kOut ? lane == kOut : (lane == dragFromLane || lane == kOut);
+        if (ok) { dragToLane = lane; dragToStep = step; }
+    }
     repaint();
 }
 
@@ -225,46 +437,59 @@ void GridView::mouseUp (const juce::MouseEvent& e)
         previewSliceIdx = -1;
     }
 
-    if (dragActive && e.getDistanceFromDragStart() > 6 && dragToStep >= 0 && dragToStep != dragFromStep)
+    if (dragActive && e.getDistanceFromDragStart() > 6 && dragToLane >= 0
+        && (dragToLane != dragFromLane || dragToStep != dragFromStep))
     {
         auto grid = proc.getGrid();
-        auto& from = grid[(size_t) dragFromLane][(size_t) dragFromStep];
-        grid[(size_t) dragFromLane][(size_t) dragToStep] = from;
-        if (! e.mods.isAltDown()) from = Cell();            // Alt/Option = copy instead of move
+        const Cell from = grid[(size_t) dragFromLane][(size_t) dragFromStep];
+
+        if (dragFromLane != kOut && dragToLane == kOut)
+        {
+            Cell n;                                        // bank -> loop: always a copy, the bank keeps its slice
+            n.slot = from.slot;
+            n.sliceId = from.sliceId;
+            grid[(size_t) kOut][(size_t) dragToStep] = n;
+        }
+        else
+        {
+            grid[(size_t) dragToLane][(size_t) dragToStep] = from;
+            const bool copy = e.mods.isAltDown() && dragFromLane == kOut;   // banks never hold duplicates
+            if (! copy) grid[(size_t) dragFromLane][(size_t) dragFromStep] = Cell();
+        }
         proc.setGrid (grid);
-        selLane = dragFromLane; selStep = dragToStep;
+        selLane = dragToLane; selStep = dragToStep;
     }
 
     dragActive = false;
     repaint();
 }
 
-void GridView::nudgeCell (int lane, int step, int semisDelta, float velDelta, int retrigDelta, bool flipReverse)
+void GridView::nudgeCell (int step, int semisDelta, float velDelta, int retrigDelta, bool flipReverse)
 {
     auto grid = proc.getGrid();
-    Cell c = grid[(size_t) lane][(size_t) step];
+    Cell c = grid[(size_t) kOut][(size_t) step];
     if (! c.filled()) return;
 
     c.semis  = juce::jlimit (-24, 24, c.semis + semisDelta);
     c.vel    = juce::jlimit (0.05f, 1.0f, c.vel + velDelta);
     c.retrig = juce::jlimit (1, 8, c.retrig + retrigDelta);
     if (flipReverse) c.rev = ! c.rev;
-    proc.setCell (lane, step, c);
+    proc.setCell (kOut, step, c);
 }
 
 void GridView::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w)
 {
     int lane, step;
-    if (! cellAt (e.x, e.y, lane, step)) return;
+    if (! cellAt (e.x, e.y, lane, step) || lane != kOut) return;      // pitch / velocity / repeats live on the loop lane
 
     wheelAccum += (w.deltaY != 0.f ? w.deltaY : w.deltaX);
     if (std::abs (wheelAccum) < 0.1f) return;
     const int dir = wheelAccum > 0 ? 1 : -1;
     wheelAccum = 0.f;
 
-    if (e.mods.isShiftDown())    nudgeCell (lane, step, 0, 0.05f * (float) dir);
-    else if (e.mods.isAltDown()) nudgeCell (lane, step, 0, 0.f, dir);
-    else                         nudgeCell (lane, step, dir, 0.f);
+    if (e.mods.isShiftDown())    nudgeCell (step, 0, 0.05f * (float) dir);
+    else if (e.mods.isAltDown()) nudgeCell (step, 0, 0.f, dir);
+    else                         nudgeCell (step, dir, 0.f);
     repaint();
 }
 
@@ -278,13 +503,16 @@ bool GridView::keyPressed (const juce::KeyPress& k)
         repaint();
         return true;
     }
-    if (k == juce::KeyPress::upKey)    { nudgeCell (selLane, selStep, 1, 0.f);       repaint(); return true; }
-    if (k == juce::KeyPress::downKey)  { nudgeCell (selLane, selStep, -1, 0.f);      repaint(); return true; }
-    if (k == juce::KeyPress::rightKey) { nudgeCell (selLane, selStep, 0, 0.f, 1);    repaint(); return true; }
-    if (k == juce::KeyPress::leftKey)  { nudgeCell (selLane, selStep, 0, 0.f, -1);   repaint(); return true; }
+
+    if (selLane != kOut) return false;
+
+    if (k == juce::KeyPress::upKey)    { nudgeCell (selStep, 1, 0.f);       repaint(); return true; }
+    if (k == juce::KeyPress::downKey)  { nudgeCell (selStep, -1, 0.f);      repaint(); return true; }
+    if (k == juce::KeyPress::rightKey) { nudgeCell (selStep, 0, 0.f, 1);    repaint(); return true; }
+    if (k == juce::KeyPress::leftKey)  { nudgeCell (selStep, 0, 0.f, -1);   repaint(); return true; }
     if (k.getTextCharacter() == 'r' || k.getTextCharacter() == 'R')
     {
-        nudgeCell (selLane, selStep, 0, 0.f, 0, true);
+        nudgeCell (selStep, 0, 0.f, 0, true);
         repaint();
         return true;
     }

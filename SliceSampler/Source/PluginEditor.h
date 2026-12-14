@@ -47,11 +47,16 @@ private:
     void chooseAndLoad();
     void chooseAndExport();
     void loadFile (const juce::File&);
+    void chooseSampleFolder();
+    void withSampleFolder (std::function<void()> action);     // runs `action` once a sample folder is known
+    void stepSample (int direction);
+    void randomSamples();
     void bindSlotParams();
     void refreshPresets();
     void generate();
-    void clearLane();
-    void clearGrid();
+    void clearLoop();
+    void clearBank();
+    void bankAll();
     void updateInfoLabel();
     void setRangePlaying (bool on);
     void rangeToNewSlice (bool loop);
@@ -71,7 +76,8 @@ private:
 
     // file / slots
     juce::TextButton loadButton { "Load..." }, fitButton { "Fit" }, exportButton { "Export slices..." },
-                     unloadButton { "Unload" };
+                     unloadButton { "Unload" }, folderButton { "Folder..." }, prevButton { "Prev" },
+                     nextButton { "Next" }, randomButton { "Random" };
     juce::TextButton slotButtons[SliceSamplerProcessor::numSlots];
     juce::Label fileLabel;
 
@@ -119,10 +125,10 @@ private:
 
     // generator
     juce::Label genTag, hitsLabel, rotLabel, varLabel, orderLabel, seedLabel;
-    juce::ComboBox algoBox, presetBox, orderBox, targetBox;
+    juce::ComboBox algoBox, presetBox, orderBox;
     juce::Slider hitsSlider, rotSlider, varSlider, seedSlider;
     juce::TextButton generateButton { "Generate" }, rerollButton { "Reroll" },
-                     clearLaneButton { "Clear lane" }, clearGridButton { "Clear grid" };
+                     clearLoopButton { "Clear loop" }, clearBankButton { "Clear bank" }, bankAllButton { "Bank all" };
 
     std::unique_ptr<SliderAtt> sensAtt, bpmAtt, gainAtt, attackAtt, releaseAtt, startAtt, rootAtt,
                                samplePitchAtt, stepsAtt, swingAtt, tempoAtt;

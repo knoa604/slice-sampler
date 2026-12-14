@@ -7,8 +7,9 @@
 class SliceSamplerProcessor : public juce::AudioProcessor
 {
 public:
-    static constexpr int numSlots = 4;
-    static constexpr int numLanes = 4;
+    static constexpr int numSlots = 3;     // three samples
+    static constexpr int numLanes = 4;     // lanes 0..2 = the sample banks, lane 3 = the loop that gets played
+    static constexpr int outLane = 3;
     static constexpr int maxSteps = 32;
     static constexpr int maxSlices = 96;
     static constexpr int maxVoices = 24;
@@ -35,7 +36,9 @@ public:
     // at the right slice when slices are trimmed, reordered or re-pitched.
     struct Slice { int start = 0, end = 0, key = -1; float pitch = 0.f; int id = -1; bool reverse = false, loop = false; Fx fx; };
 
-    // One grid cell: which slice plays, plus per-step pitch (semitones) and velocity.
+    // One grid cell: a slice (slot + stable slice id), plus per-step pitch (semitones), velocity, repeats, reverse.
+    // Lanes 0..2 are BANKS: bank N only holds slices of sample N and is never played by the transport.
+    // Lane 3 (outLane) is the LOOP: it holds slices from any bank and is what the sequencer plays.
     struct Cell
     {
         int slot = -1, sliceId = -1, semis = 0;
@@ -82,6 +85,13 @@ public:
     bool isSlotLoaded (int slot) const { return slots[(size_t) slot].buffer.getNumSamples() > 0; }
     juce::String getSlotName (int slot) const { return slots[(size_t) slot].file.getFileName(); }
 
+    // ---- Sample folder: Load opens it, Prev / Next / Random step through it ----
+    juce::File getSampleFolder() const { return sampleFolder; }
+    void setSampleFolder (const juce::File&);               // also remembered between sessions
+    juce::Array<juce::File> listSampleFiles() const;        // audio files in the folder, in natural name order
+    bool loadNeighbourFile (int slot, int direction);       // +1 next file, -1 previous; replaces that platter's sample
+    int  loadRandomSamples();                               // a random file onto every platter; returns how many loaded
+
     // The no-argument versions refer to the active slot.
     const juce::AudioBuffer<float>& getSample() const { return slots[(size_t) activeSlot.load()].buffer; }
     const juce::AudioBuffer<float>& getSample (int slot) const { return slots[(size_t) slot].buffer; }
@@ -104,6 +114,7 @@ public:
     void setFx (const Fx&);
     void copyFxToAllSlices();                          // current slice's effects -> every slice of this sample
 
+    bool isSampleReversed (int slot) const { return pReverse[juce::jlimit (0, numSlots - 1, slot)]->load() > 0.5f; }
     int  getSelected (int slot) const { return slots[(size_t) juce::jlimit (0, numSlots - 1, slot)].selected.load(); }
 
     void setSliceReverse (int index, bool on);
@@ -234,6 +245,7 @@ private:
     void computeSequencerEvents (int numSamples, SeqEvent* out, int& count);
     void renderVoices (juce::AudioBuffer<float>&, int start, int num);
 
+    juce::File sampleFolder;
     juce::CriticalSection dataLock;
     juce::AudioFormatManager formatManager;
     std::array<SlotData, numSlots> slots;
@@ -260,7 +272,7 @@ private:
     std::atomic<float>* pSamplePitch[numSlots];
     std::atomic<float>* pReverse[numSlots];
     std::atomic<float>* pFxScope[numSlots];            // 0 = per slice, 1 = per sample
-    std::atomic<float>* pPoly[numSlots];               // 0 = mono (one slice at a time), 1 = poly
+    std::atomic<float>* pPoly;                         // 0 = mono (one slice at a time), 1 = poly
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SliceSamplerProcessor)
 };

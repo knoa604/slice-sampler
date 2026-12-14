@@ -279,7 +279,8 @@ void WaveformView::paint (juce::Graphics& g)
     g.fillAll (look::waveBg);
     const int n = proc.getSample().getNumSamples();
     const int W = getWidth(), H = waveHeight();
-    const auto col = look::slot (proc.getActiveSlot());
+    const int slot = proc.getActiveSlot();
+    const auto col = look::slot (slot);                     // the sample's own colour (used when it has no slices)
 
     if (n == 0)
     {
@@ -332,22 +333,49 @@ void WaveformView::paint (juce::Graphics& g)
     {
         const float x0 = sampleToX (sl[i].start), x1 = sampleToX (sl[i].end);
         if (x1 < 0 || x0 > W) continue;
-        if (isActive (i))                 g.setColour (col.withAlpha (0.22f));
+        if (isActive (i))                 g.setColour (look::sliceColour (slot, (int) i).withAlpha (0.22f));
         else if ((int) i == sel)          g.setColour (look::marker.withAlpha (0.08f));
         else                              continue;
         g.fillRect (juce::Rectangle<float> (x0, (float) top, x1 - x0, (float) (H - top)));
     }
 
-    // ---- waveform ----
+    // ---- waveform: an ombre that fades from each slice's colour into the next one ----
+    // Every slice starts at a transient and has a colour of its own (shades of the sample's colour family); the
+    // colour holds for the first part of the slice, then melts into the next slice's colour. The hit itself glows.
+    std::vector<int> order (sl.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
+    std::sort (order.begin(), order.end(), [&] (int a, int b) { return sl[(size_t) a].start < sl[(size_t) b].start; });
+    std::vector<double> starts;
+    for (int o : order) starts.push_back ((double) sl[(size_t) o].start);
+
+    auto ombre = [&] (double pos) -> juce::Colour
+    {
+        if (order.empty()) return col;
+        const int k = (int) (std::upper_bound (starts.begin(), starts.end(), pos) - starts.begin()) - 1;
+        if (k < 0) return look::sliceColour (slot, order[0]).withMultipliedBrightness (0.55f);
+
+        const int si = order[(size_t) k];
+        const auto& sc = sl[(size_t) si];
+        const juce::Colour c0 = look::sliceColour (slot, si);
+        if (pos >= sc.end) return c0.withMultipliedBrightness (0.55f);                  // a gap between slices
+
+        const double frac = (pos - sc.start) / (double) juce::jmax (1, sc.end - sc.start);
+        const juce::Colour c1 = (k + 1 < (int) order.size()) ? look::sliceColour (slot, order[(size_t) k + 1]) : c0;
+        float t = juce::jlimit (0.f, 1.f, (float) ((frac - 0.35) / 0.65));
+        t = t * t * (3.f - 2.f * t);                                                     // smooth fade
+        const float glow = juce::jmax (0.f, 1.f - (float) frac * 10.f);                  // the transient itself is brighter
+        return c0.interpolatedWith (c1, t).brighter (0.45f * glow);
+    };
+
     const float area = (float) (H - top);
     const float mid = top + area * 0.5f, half = area * 0.45f;
-    g.setColour (col.withAlpha (0.9f));
     for (int x = 0; x < W; ++x)
     {
         float lo, hi;
         getPeak ((int) xToSample (x), (int) xToSample (x + 1), lo, hi);
         if (lo > hi) continue;
         const float y1 = mid - hi * half, y2 = mid - lo * half;
+        g.setColour (ombre (xToSample ((double) x + 0.5)).withAlpha (0.95f));
         g.fillRect ((float) x, y1, 1.0f, juce::jmax (1.0f, y2 - y1));
     }
 
@@ -379,11 +407,12 @@ void WaveformView::paint (juce::Graphics& g)
         if (x1 < 0 || x0 > W) return;
 
         const bool selected = (int) i == sel;
+        const auto sc = look::sliceColour (slot, (int) i);
         juce::Rectangle<float> strip (x0, (float) (rulerH + lanes[i] * laneH + 1), juce::jmax (2.f, x1 - x0), (float) (laneH - 2));
 
-        g.setColour (selected ? look::marker : col.withAlpha (isActive (i) ? 0.75f : 0.38f));
+        g.setColour (selected ? look::marker : sc.withAlpha (isActive (i) ? 0.85f : 0.45f));
         g.fillRect (strip);
-        g.setColour (selected ? look::marker.brighter (0.4f) : col.withAlpha (0.8f));
+        g.setColour (selected ? look::marker.brighter (0.4f) : sc.withAlpha (0.85f));
         g.drawRect (strip, 1.f);
 
         if (strip.getWidth() > 24.f)

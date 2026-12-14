@@ -64,16 +64,17 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     keyboard.setScrollButtonsVisible (false);
     keyboard.setKeyPressBaseOctave (3);
 
-    for (auto* b : { &loadButton, &fitButton, &exportButton, &unloadButton, &detectButton, &gridButton,
+    for (auto* b : { &loadButton, &folderButton, &prevButton, &nextButton, &randomButton,
+                     &fitButton, &exportButton, &unloadButton, &detectButton, &gridButton,
                      &autoBpmButton, &clearButton, &learnButton, &unassignButton, &resetMapButton,
-                     &deleteButton, &playButton, &generateButton, &rerollButton, &clearLaneButton,
-                     &clearGridButton, &zoomOutButton, &zoomInButton, &zoomSelButton, &rangeSliceButton,
+                     &deleteButton, &playButton, &generateButton, &rerollButton, &clearLoopButton,
+                     &clearBankButton, &bankAllButton, &zoomOutButton, &zoomInButton, &zoomSelButton, &rangeSliceButton,
                      &rangePlayButton, &rangeToSliceButton, &rangeToLoopButton, &cropButton, &cutButton,
                      &undoButton, &copyFxButton })
         addAndMakeVisible (b);
 
     for (auto* c : { &divBox, &playModeBox, &triggerBox, &monoPolyBox, &rateBox, &algoBox, &presetBox,
-                     &orderBox, &targetBox, &fxScopeBox, &fTypeBox, &lfoDestBox, &lfoShapeBox, &lfoSyncBox,
+                     &orderBox, &fxScopeBox, &fTypeBox, &lfoDestBox, &lfoShapeBox, &lfoSyncBox,
                      &retrigBox })
         addAndMakeVisible (c);
 
@@ -190,10 +191,8 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
                            "Probability (metric)", "Number sequences" }, 1);
     orderBox.addItemList ({ "In order", "Reverse", "Ping-pong", "Random", "Random walk",
                             "Stutter", "Original position" }, 1);
-    targetBox.addItemList ({ "Selected lane", "All lanes" }, 1);
     algoBox.setSelectedItemIndex (0, juce::dontSendNotification);
     orderBox.setSelectedItemIndex (0, juce::dontSendNotification);
-    targetBox.setSelectedItemIndex (0, juce::dontSendNotification);
     refreshPresets();
 
     // ---- parameter attachments ----
@@ -213,6 +212,7 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     rateAtt     = std::make_unique<ComboAtt>  (proc.apvts, "rate", rateBox);
     loopAtt     = std::make_unique<ButtonAtt> (proc.apvts, "loop", loopButton);
     gridOnAtt   = std::make_unique<ButtonAtt> (proc.apvts, "gridOn", gridOnButton);
+    monoPolyAtt = std::make_unique<ComboAtt>  (proc.apvts, "poly", monoPolyBox);          // one switch: mono = one slice at a time
     bindSlotParams();                                  // pitch, reverse, mono/poly + FX scope follow the active sample
 
     lastStartVal = (int) startSlider.getValue();
@@ -266,6 +266,10 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
 
     waveform.onFileDropped = [this] (const juce::File& f) { loadFile (f); };
     loadButton.onClick     = [this] { chooseAndLoad(); };
+    folderButton.onClick   = [this] { chooseSampleFolder(); };
+    prevButton.onClick     = [this] { withSampleFolder ([this] { stepSample (-1); }); };
+    nextButton.onClick     = [this] { withSampleFolder ([this] { stepSample (1); }); };
+    randomButton.onClick   = [this] { withSampleFolder ([this] { randomSamples(); }); };
     exportButton.onClick   = [this] { chooseAndExport(); };
     unloadButton.onClick   = [this] { proc.unloadSlot (proc.getActiveSlot()); };
     fitButton.onClick      = [this] { waveform.zoomFit(); };
@@ -291,14 +295,15 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
         seedSlider.setValue (juce::Random::getSystemRandom().nextInt (10000));
         generate();
     };
-    clearLaneButton.onClick = [this] { clearLane(); };
-    clearGridButton.onClick = [this] { clearGrid(); };
+    clearLoopButton.onClick = [this] { clearLoop(); };
+    clearBankButton.onClick = [this] { clearBank(); };
+    bankAllButton.onClick   = [this] { bankAll(); };
 
     proc.keyboardState.addListener (this);
 
     setResizable (true, true);
-    setResizeLimits (980, 860, 1800, 1400);
-    setSize (1100, 1010);
+    setResizeLimits (980, 892, 1800, 1400);
+    setSize (1100, 1040);
     startTimerHz (20);
 }
 
@@ -360,8 +365,6 @@ void SliceSamplerEditor::bindSlotParams()
     samplePitchAtt = std::make_unique<SliderAtt> (proc.apvts, "pitch" + id, samplePitchKnob);
     revSampleAtt.reset();
     revSampleAtt = std::make_unique<ButtonAtt> (proc.apvts, "reverse" + id, revSampleButton);
-    monoPolyAtt.reset();
-    monoPolyAtt = std::make_unique<ComboAtt> (proc.apvts, "poly" + id, monoPolyBox);
     fxScopeAtt.reset();
     fxScopeAtt = std::make_unique<ComboAtt> (proc.apvts, "fxScope" + id, fxScopeBox);
 
@@ -383,8 +386,11 @@ void SliceSamplerEditor::resized()
 
     // file bar
     auto top = r.removeFromTop (28);
-    loadButton.setBounds (top.removeFromLeft (80));
-    top.removeFromLeft (8);
+    place (top, loadButton, 70, 4);
+    place (top, folderButton, 84, 12);
+    place (top, prevButton, 52, 2);
+    place (top, nextButton, 52, 12);
+    place (top, randomButton, 76, 12);
     exportButton.setBounds (top.removeFromRight (130));
     fileLabel.setBounds (top);
     r.removeFromTop (4);
@@ -393,7 +399,7 @@ void SliceSamplerEditor::resized()
     auto slotRow = r.removeFromTop (30);
     unloadButton.setBounds (slotRow.removeFromRight (80));
     slotRow.removeFromRight (8);
-    const int sw = (slotRow.getWidth() - 3 * 6) / SliceSamplerProcessor::numSlots;
+    const int sw = (slotRow.getWidth() - (SliceSamplerProcessor::numSlots - 1) * 6) / SliceSamplerProcessor::numSlots;
     for (int i = 0; i < SliceSamplerProcessor::numSlots; ++i)
         place (slotRow, slotButtons[i], sw);
     r.removeFromTop (4);
@@ -446,7 +452,7 @@ void SliceSamplerEditor::resized()
     keyboard.setKeyWidth ((float) keyboard.getWidth() / 75.f);
     r.removeFromBottom (6);
 
-    grid.setBounds (r.removeFromBottom (140));
+    grid.setBounds (r.removeFromBottom (GridView::preferredHeight));
     r.removeFromBottom (6);
 
     auto gen2 = r.removeFromBottom (28);
@@ -467,10 +473,10 @@ void SliceSamplerEditor::resized()
     place (gen2, seedLabel, 36, 0);
     place (gen2, seedSlider, 110, 4);
     place (gen2, rerollButton, 56, 10);
-    place (gen2, targetBox, 110, 10);
     place (gen2, generateButton, 80);
-    place (gen2, clearLaneButton, 80);
-    place (gen2, clearGridButton, 80);
+    place (gen2, clearLoopButton, 84);
+    place (gen2, clearBankButton, 84, 16);
+    place (gen2, bankAllButton, 80);
 
     place (gen1, genTag, 74, 0);
     place (gen1, algoBox, 140, 6);
@@ -604,18 +610,43 @@ void SliceSamplerEditor::refreshPresets()
     hitsSlider.setEnabled (alg != rhythm::Algorithm::Library);
 }
 
-// Each lane is filled from its own sample only (lane A <- sample A, ...).
+// The LOOP lane is filled from the BANKS - the slices you picked in rows A, B and C. The banks themselves are
+// never touched, so your picks survive every Generate.
 void SliceSamplerEditor::generate()
 {
     using namespace rhythm;
-    const int numSlots = SliceSamplerProcessor::numSlots;
+    constexpr int numSlots = SliceSamplerProcessor::numSlots, loop = SliceSamplerProcessor::outLane;
 
-    bool anyLoaded = false;
-    for (int s = 0; s < numSlots; ++s) anyLoaded = anyLoaded || proc.isSlotLoaded (s);
-    if (! anyLoaded)
+    auto g = proc.getGrid();
+
+    // the pool: every slice sitting in a bank - bank A first, then B, then C, each left to right
+    std::vector<PoolItem> pool;
+    std::vector<int> sliceIds;
+    for (int slot = 0; slot < numSlots; ++slot)
     {
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "Nothing to arrange",
-                                                "Load at least one sample first.");
+        if (! proc.isSlotLoaded (slot)) continue;
+        const auto slices = proc.getSlices (slot);
+        const double len = (double) juce::jmax (1, proc.getSample (slot).getNumSamples());
+
+        for (int step = 0; step < SliceSamplerProcessor::maxSteps; ++step)
+        {
+            const auto& c = g[(size_t) slot][(size_t) step];
+            if (! c.filled()) continue;
+            for (size_t i = 0; i < slices.size(); ++i)
+                if (slices[i].id == c.sliceId)
+                {
+                    pool.push_back ({ slot, (int) i, (double) slices[i].start / len });
+                    sliceIds.push_back (c.sliceId);
+                    break;
+                }
+        }
+    }
+
+    if (pool.empty())
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "The banks are empty",
+            "Pick the slices you want to use first: select a slice in the waveform, then click a cell in that "
+            "sample's bank row (A, B or C) - or press \"Bank all\" to put every slice of the active sample in its bank.");
         return;
     }
 
@@ -630,54 +661,55 @@ void SliceSamplerEditor::generate()
 
     const auto alg = (Algorithm) juce::jmax (0, algoBox.getSelectedItemIndex());
     const auto ord = (Order) juce::jmax (0, orderBox.getSelectedItemIndex());
-    const bool allLanes = targetBox.getSelectedItemIndex() == 1;
 
-    std::vector<int> lanes;
-    if (allLanes) for (int l = 0; l < SliceSamplerProcessor::numLanes; ++l) lanes.push_back (l);
-    else          lanes.push_back (grid.getSelectedLane());
+    const auto L = generateLane (alg, p, 0, false);
+    std::vector<int> hitSteps;
+    for (int s = 0; s < steps; ++s) if (L.hit[(size_t) s]) hitSteps.push_back (s);
 
-    auto g = proc.getGrid();
-    for (int lane : lanes)
+    const auto picks = pickPool (ord, hitSteps, pool, steps, p.seed);
+
+    for (auto& c : g[(size_t) loop]) c = Cell();
+    for (size_t k = 0; k < hitSteps.size(); ++k)
     {
-        for (auto& c : g[(size_t) lane]) c = Cell();
-        if (! proc.isSlotLoaded (lane)) continue;            // nothing loaded in that lane's sample
-
-        const auto slices = proc.getSlices (lane);
-        const double len = (double) juce::jmax (1, proc.getSample (lane).getNumSamples());
-
-        const auto L = generateLane (alg, p, lane, allLanes);
-        std::vector<int> hitSteps;
-        for (int s = 0; s < steps; ++s) if (L.hit[(size_t) s]) hitSteps.push_back (s);
-
-        std::vector<PoolItem> pool;
-        for (size_t i = 0; i < slices.size(); ++i)
-            pool.push_back ({ lane, (int) i, (double) slices[i].start / len });
-        if (pool.empty()) continue;
-
-        const auto picks = pickPool (ord, hitSteps, pool, steps, p.seed + (unsigned) lane * 977u);
-        for (size_t k = 0; k < hitSteps.size(); ++k)
-        {
-            if (picks[k] < 0) continue;
-            Cell c;
-            c.slot = lane;
-            c.sliceId = slices[(size_t) pool[(size_t) picks[k]].slice].id;
-            c.vel = L.vel[(size_t) hitSteps[k]];
-            g[(size_t) lane][(size_t) hitSteps[k]] = c;
-        }
+        if (picks[k] < 0) continue;
+        Cell c;
+        c.slot = pool[(size_t) picks[k]].slot;
+        c.sliceId = sliceIds[(size_t) picks[k]];
+        c.vel = L.vel[(size_t) hitSteps[k]];
+        g[(size_t) loop][(size_t) hitSteps[k]] = c;
     }
     proc.setGrid (g);
 }
 
-void SliceSamplerEditor::clearLane()
+void SliceSamplerEditor::clearLoop()
 {
     auto g = proc.getGrid();
-    for (auto& c : g[(size_t) grid.getSelectedLane()]) c = Cell();
+    for (auto& c : g[(size_t) SliceSamplerProcessor::outLane]) c = Cell();
     proc.setGrid (g);
 }
 
-void SliceSamplerEditor::clearGrid()
+void SliceSamplerEditor::clearBank()
 {
-    proc.setGrid (SliceSamplerProcessor::Grid {});
+    auto g = proc.getGrid();
+    for (auto& c : g[(size_t) grid.getActiveBank()]) c = Cell();
+    proc.setGrid (g);
+}
+
+// Every slice of the active sample goes into its bank (the first 32; a bank has 32 cells).
+void SliceSamplerEditor::bankAll()
+{
+    const int slot = grid.getActiveBank();
+    if (! proc.isSlotLoaded (slot)) return;
+
+    const auto slices = proc.getSlices (slot);
+    auto g = proc.getGrid();
+    for (int step = 0; step < SliceSamplerProcessor::maxSteps; ++step)
+    {
+        Cell c;
+        if (step < (int) slices.size()) { c.slot = slot; c.sliceId = slices[(size_t) step].id; }
+        g[(size_t) slot][(size_t) step] = c;
+    }
+    proc.setGrid (g);
 }
 
 //==============================================================================
@@ -775,7 +807,9 @@ void SliceSamplerEditor::timerCallback()
         ? look::slotLetter (active) + ":  " + proc.getLoadedFile().getFileName() + "   -   "
               + juce::String (n) + (n == 1 ? " slice" : " slices")
         : "Sample " + look::slotLetter (active) + " is empty";
-    if (label != lastFileLabel) { lastFileLabel = label; fileLabel.setText (label, juce::dontSendNotification); }
+    const auto folder = proc.getSampleFolder();
+    const juce::String fullLabel = folder.isDirectory() ? label + "      |  folder: " + folder.getFileName() : label;
+    if (fullLabel != lastFileLabel) { lastFileLabel = fullLabel; fileLabel.setText (fullLabel, juce::dontSendNotification); }
 
     updateInfoLabel();
 
@@ -812,15 +846,89 @@ void SliceSamplerEditor::timerCallback()
 //==============================================================================
 void SliceSamplerEditor::loadFile (const juce::File& f)
 {
-    if (! proc.loadFile (f))
+    if (proc.loadFile (f))
+        proc.setSampleFolder (f.getParentDirectory());           // Next / Prev / Random work from here
+    else
         juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Couldn't load file",
                                                 "Unsupported or unreadable file:\n" + f.getFullPathName());
 }
 
+//==============================================================================
+// Sample folder
+//==============================================================================
+void SliceSamplerEditor::chooseSampleFolder()
+{
+    const auto start = proc.getSampleFolder().isDirectory() ? proc.getSampleFolder()
+                                                            : juce::File::getSpecialLocation (juce::File::userMusicDirectory);
+    chooser = std::make_unique<juce::FileChooser> ("Choose your sample folder", start, "*");
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+        [this] (const juce::FileChooser& fc)
+        {
+            const auto dir = fc.getResult();
+            if (! dir.isDirectory()) return;
+            proc.setSampleFolder (dir);
+            if (proc.listSampleFiles().isEmpty())
+                juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "No audio files",
+                    "There are no audio files (wav, aiff, flac, ogg, mp3) directly inside:\n" + dir.getFullPathName());
+        });
+}
+
+// Prev / Next / Random need a folder. Use the remembered one, else the folder of the sample that is loaded,
+// else ask for one.
+void SliceSamplerEditor::withSampleFolder (std::function<void()> action)
+{
+    if (! proc.getSampleFolder().isDirectory())
+    {
+        const auto current = proc.getLoadedFile();
+        if (current.existsAsFile()) proc.setSampleFolder (current.getParentDirectory());
+    }
+
+    if (proc.getSampleFolder().isDirectory())
+    {
+        action();
+        return;
+    }
+
+    chooser = std::make_unique<juce::FileChooser> ("Choose your sample folder",
+        juce::File::getSpecialLocation (juce::File::userMusicDirectory), "*");
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+        [this, action] (const juce::FileChooser& fc)
+        {
+            const auto dir = fc.getResult();
+            if (! dir.isDirectory()) return;
+            proc.setSampleFolder (dir);
+            action();
+        });
+}
+
+void SliceSamplerEditor::stepSample (int direction)
+{
+    if (proc.listSampleFiles().isEmpty())
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "No audio files",
+            "The sample folder has no audio files in it:\n" + proc.getSampleFolder().getFullPathName());
+        return;
+    }
+    proc.loadNeighbourFile (proc.getActiveSlot(), direction);   // replaces the active platter's sample
+}
+
+void SliceSamplerEditor::randomSamples()
+{
+    if (proc.listSampleFiles().isEmpty())
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, "No audio files",
+            "The sample folder has no audio files in it:\n" + proc.getSampleFolder().getFullPathName());
+        return;
+    }
+    proc.loadRandomSamples();                                   // a random file onto every platter
+}
+
 void SliceSamplerEditor::chooseAndLoad()
 {
+    const auto folder = proc.getSampleFolder();
     chooser = std::make_unique<juce::FileChooser> ("Choose an audio file for sample " + look::slotLetter (proc.getActiveSlot()),
-        juce::File::getSpecialLocation (juce::File::userMusicDirectory), "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3");
+        folder.isDirectory() ? folder : juce::File::getSpecialLocation (juce::File::userMusicDirectory),
+        "*.wav;*.aif;*.aiff;*.flac;*.ogg;*.mp3");
 
     chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
         [this] (const juce::FileChooser& fc)
