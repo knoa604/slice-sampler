@@ -116,6 +116,7 @@ private:
     juce::Slider gainSlider, attackSlider, releaseSlider, rootSlider, samplePitchKnob, slicePitchKnob;
     juce::ComboBox playModeBox, triggerBox, monoPolyBox;
     juce::TextButton flipButton { "Show keyboard" };
+    juce::TextButton panelButton { "Hide FX" };        // hides / shows the controls + effects block to give the waveform room
 
     // comb filter + bitcrusher knobs (part of the per slice / per sample effects)
     juce::Label combFreqLabel, combFbLabel, combMixLabel, crushBitsLabel, crushRateLabel, crushMixLabel;
@@ -154,7 +155,8 @@ private:
     std::atomic<bool> learning { false };
     std::atomic<int> learnedNote { -1 };
     int lastStartVal = 36, lastSlot = -1, rangeSlot = 0;
-    bool rangePlaying = false, keyboardShown = false, focusGrabbed = false;
+    bool rangePlaying = false, keyboardShown = false, focusGrabbed = false, middleHidden = false;
+    std::vector<juce::Component*> middleParts;         // everything in the controls + effects block
     juce::String lastFileLabel, lastInfo;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SliceSamplerEditor)

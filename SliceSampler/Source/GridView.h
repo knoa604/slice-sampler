@@ -39,7 +39,8 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     bool keyPressed (const juce::KeyPress&) override;
 
-    static constexpr int panelHeight = 92;
+    static constexpr int bankPanelHeight = 92;      // three bank rows
+    static constexpr int loopPanelHeight = 86;      // step numbers + the multi lane
 
 private:
     static constexpr float labelW = 90.f, bankRowH = 30.f, stepHeaderH = 14.f;

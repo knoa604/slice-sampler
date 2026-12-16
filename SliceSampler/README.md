@@ -14,8 +14,19 @@ No compiler? Upload this folder to a GitHub repo - .github/workflows/build.yml b
 Windows + macOS VST3 for you (Actions tab -> download the artifact).
 
 ## The layout, top to bottom
-waveform of the active sample -> playback controls -> effects (per slice or per sample) -> knobs -> **the three banks**
--> multi-lane transport + generator -> **the multi lane** (which flips to the keyboard).
+1. Sample folder buttons (Load, Folder, Prev, Next, Random), the three sample platters A / B / C, Unload, Export.
+2. Slicing tools, then the selected-slice tools, then zoom + range (with the sample info and the **Hide FX** button).
+3. **The waveform of the active sample.**
+4. The controls + effects block: playback controls, FX scope / filter / tape stop / LFO on the left, and the
+   **knobs on the right** (sample pitch, slice pitch, comb filter, bitcrusher).
+5. **The three banks.**
+6. Multi-lane transport + the generator.
+7. **The multi lane** (flips to the keyboard).
+
+**Everything is meant to fit on your screen at once.** The window opens at a size that fits the screen it is on, and
+the waveform, the banks and the multi lane are always visible together. When the window is too short for the controls
++ effects block (the waveform would drop below 120 px) the block hides itself; the **Hide FX / Show FX** button hides
+or shows it by hand. Hidden effects keep working - they are just out of sight.
 
 ## Samples (A, B, C), banks and the multi lane
 Click A / B / C to choose the active sample, then Load... (or drop a file on the waveform). Everything above the banks

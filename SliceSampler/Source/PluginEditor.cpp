@@ -74,7 +74,7 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
                      &fitButton, &exportButton, &unloadButton, &detectButton, &gridButton,
                      &autoBpmButton, &clearButton, &learnButton, &unassignButton, &resetMapButton,
                      &deleteButton, &playButton, &generateButton, &rerollButton, &clearLoopButton,
-                     &clearBankButton, &bankAllButton, &flipButton, &zoomOutButton, &zoomInButton, &zoomSelButton, &rangeSliceButton,
+                     &clearBankButton, &bankAllButton, &flipButton, &panelButton, &zoomOutButton, &zoomInButton, &zoomSelButton, &rangeSliceButton,
                      &rangePlayButton, &rangeToSliceButton, &rangeToLoopButton, &cropButton, &cutButton,
                      &undoButton, &copyFxButton })
         addAndMakeVisible (b);
@@ -150,10 +150,10 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     setupSlider (tapeStartSlider, tapeStartLabel, "Start");
     setupSlider (lfoRateSlider, lfoRateLabel, "Rate", " Hz");
     setupSlider (lfoDepthSlider, lfoDepthLabel, "Depth");
-    setupKnob (samplePitchKnob, samplePitchLabel, "SAMPLE PITCH");
+    setupKnob (samplePitchKnob, samplePitchLabel, "PITCH");
     setupKnob (slicePitchKnob, slicePitchLabel, "SLICE PITCH");
     setupFxKnob (combFreqKnob, combFreqLabel, "COMB FREQ");
-    setupFxKnob (combFbKnob, combFbLabel, "COMB FEEDBACK");
+    setupFxKnob (combFbKnob, combFbLabel, "COMB FB");
     setupFxKnob (combMixKnob, combMixLabel, "COMB MIX");
     setupFxKnob (crushBitsKnob, crushBitsLabel, "CRUSH BITS");
     setupFxKnob (crushRateKnob, crushRateLabel, "CRUSH RATE");
@@ -291,6 +291,7 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     crushRateKnob.onValueChange = [this] { const float v = (float) crushRateKnob.getValue(); editFx ([v] (Fx& f) { f.crushRate = v; }); };
     crushMixKnob.onValueChange  = [this] { const float v = (float) crushMixKnob.getValue();  editFx ([v] (Fx& f) { f.crushMix = v; }); };
     flipButton.onClick = [this] { showKeyboard (! keyboardShown); };
+    panelButton.onClick = [this] { middleHidden = ! middleHidden; resized(); };
 
     zoomOutButton.onClick      = [this] { waveform.zoomBy (2.0); };
     zoomInButton.onClick       = [this] { waveform.zoomBy (0.5); };
@@ -347,11 +348,28 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
         if (auto* b = dynamic_cast<juce::Button*> (c))
             b->setMouseClickGrabsKeyboardFocus (false);
 
+    middleParts = {
+        &gainLabel, &gainSlider, &attackLabel, &attackSlider, &releaseLabel, &releaseSlider,
+        &playTag, &playModeBox, &rootLabel, &rootSlider, &loopButton, &triggerBox, &monoPolyBox,
+        &fxTag, &fxScopeBox, &copyFxButton, &revSampleButton, &revSliceButton, &loopSliceButton,
+        &filterTag, &fTypeBox, &fCutoffLabel, &fCutoffSlider, &fResLabel, &fResSlider,
+        &tapeButton, &tapeTimeLabel, &tapeTimeSlider, &tapeStartLabel, &tapeStartSlider,
+        &lfoTag, &lfoDestBox, &lfoShapeBox, &lfoRateLabel, &lfoRateSlider, &lfoSyncBox,
+        &lfoDepthLabel, &lfoDepthSlider, &retrigLabel, &retrigBox,
+        &samplePitchLabel, &samplePitchKnob, &slicePitchLabel, &slicePitchKnob,
+        &combFreqLabel, &combFreqKnob, &combFbLabel, &combFbKnob, &combMixLabel, &combMixKnob,
+        &crushBitsLabel, &crushBitsKnob, &crushRateLabel, &crushRateKnob, &crushMixLabel, &crushMixKnob };
+
     showKeyboard (false);                              // the multi lane is shown by default
 
     setResizable (true, true);
-    setResizeLimits (980, 900, 1800, 1400);
-    setSize (1100, 1040);
+    {
+        const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay();
+        const auto area = display != nullptr ? display->userArea : juce::Rectangle<int> (0, 0, 1920, 1080);
+        setResizeLimits (1260, 560, 1900, 1500);
+        setSize (juce::jlimit (1260, 1500, area.getWidth() - 30),
+                 juce::jlimit (560, 960, area.getHeight() - 90));    // always fits on the screen it opens on
+    }
     startTimerHz (20);
 }
 
@@ -365,7 +383,7 @@ SliceSamplerEditor::~SliceSamplerEditor()
 void SliceSamplerEditor::setupSlider (juce::Slider& s, juce::Label& l, const juce::String& text, const juce::String& suffix)
 {
     s.setSliderStyle (juce::Slider::LinearHorizontal);
-    s.setTextBoxStyle (juce::Slider::TextBoxRight, false, 62, 20);
+    s.setTextBoxStyle (juce::Slider::TextBoxRight, false, 54, 20);
     s.setTextValueSuffix (suffix);
     s.setColour (juce::Slider::trackColourId, look::accent);
     s.setColour (juce::Slider::thumbColourId, look::accent.brighter (0.3f));
@@ -385,6 +403,7 @@ void SliceSamplerEditor::setupKnob (juce::Slider& s, juce::Label& l, const juce:
     s.setColour (juce::Slider::thumbColourId, juce::Colours::white);
     setupLabel (l, text);
     l.setJustificationType (juce::Justification::centred);
+    l.setFont (juce::Font (11.f, juce::Font::bold));
     addAndMakeVisible (s);
 }
 
@@ -416,7 +435,7 @@ void SliceSamplerEditor::bindSlotParams()
     fxScopeAtt.reset();
     fxScopeAtt = std::make_unique<ComboAtt> (proc.apvts, "fxScope" + id, fxScopeBox);
 
-    samplePitchLabel.setText ("SAMPLE " + look::slotLetter (slot) + " PITCH", juce::dontSendNotification);
+    samplePitchLabel.setText ("PITCH (" + look::slotLetter (slot) + ")", juce::dontSendNotification);
     samplePitchKnob.setColour (juce::Slider::rotarySliderFillColourId, look::slot (slot));
     revSampleButton.setButtonText ("Reverse sample " + look::slotLetter (slot));
 }
@@ -432,27 +451,23 @@ void SliceSamplerEditor::resized()
         row.removeFromLeft (gap);
     };
 
-    // file bar
+    // ---- row 1: sample folder buttons | the three sample platters | unload + export
     auto top = r.removeFromTop (28);
     place (top, loadButton, 70, 4);
-    place (top, folderButton, 84, 12);
+    place (top, folderButton, 84, 8);
     place (top, prevButton, 52, 2);
-    place (top, nextButton, 52, 12);
-    place (top, randomButton, 76, 12);
+    place (top, nextButton, 52, 8);
+    place (top, randomButton, 76, 16);
     exportButton.setBounds (top.removeFromRight (130));
-    fileLabel.setBounds (top);
-    r.removeFromTop (4);
-
-    // sample slots
-    auto slotRow = r.removeFromTop (30);
-    unloadButton.setBounds (slotRow.removeFromRight (80));
-    slotRow.removeFromRight (8);
-    const int sw = (slotRow.getWidth() - (SliceSamplerProcessor::numSlots - 1) * 6) / SliceSamplerProcessor::numSlots;
+    top.removeFromRight (8);
+    unloadButton.setBounds (top.removeFromRight (80));
+    top.removeFromRight (16);
+    const int sw = (top.getWidth() - (SliceSamplerProcessor::numSlots - 1) * 6) / SliceSamplerProcessor::numSlots;
     for (int i = 0; i < SliceSamplerProcessor::numSlots; ++i)
-        place (slotRow, slotButtons[i], sw);
+        place (top, slotButtons[i], sw);
     r.removeFromTop (4);
 
-    // slicing tools
+    // ---- slicing tools
     auto row = r.removeFromTop (28);
     place (row, transTag, 92, 0);
     place (row, sensLabel, 70, 0);
@@ -467,7 +482,7 @@ void SliceSamplerEditor::resized()
     place (row, clearButton, 56);
     r.removeFromTop (4);
 
-    // selected-slice tools
+    // ---- selected-slice tools
     row = r.removeFromTop (28);
     place (row, sliceTag, 52, 0);
     place (row, sliceInfo, 290, 8);
@@ -479,8 +494,10 @@ void SliceSamplerEditor::resized()
     place (row, startSlider, 150);
     r.removeFromTop (4);
 
-    // zoom + range
+    // ---- zoom + range, then the sample info and the FX show / hide button on the right
     row = r.removeFromTop (28);
+    panelButton.setBounds (row.removeFromRight (110));
+    row.removeFromRight (10);
     place (row, zoomOutButton, 30, 2);
     place (row, zoomInButton, 30, 2);
     place (row, fitButton, 44, 2);
@@ -492,12 +509,13 @@ void SliceSamplerEditor::resized()
     place (row, rangeToLoopButton, 76);
     place (row, cropButton, 54);
     place (row, cutButton, 54, 16);
-    place (row, undoButton, 90);
+    place (row, undoButton, 90, 16);
+    fileLabel.setBounds (row);
     r.removeFromTop (4);
 
     // ---- bottom up ----
     // bottom panel: the multi lane - or, flipped, the keyboard (they share the same space)
-    auto bottomPanel = r.removeFromBottom (GridView::panelHeight);
+    auto bottomPanel = r.removeFromBottom (GridView::loopPanelHeight);
     loopView.setBounds (bottomPanel);
     keyboard.setBounds (bottomPanel);
     keyboard.setKeyWidth ((float) keyboard.getWidth() / 75.f);
@@ -510,19 +528,15 @@ void SliceSamplerEditor::resized()
     auto transport = r.removeFromBottom (28);
     r.removeFromBottom (6);
 
-    banksView.setBounds (r.removeFromBottom (GridView::panelHeight));
+    banksView.setBounds (r.removeFromBottom (GridView::bankPanelHeight));
     r.removeFromBottom (6);
 
-    auto knobRow = r.removeFromBottom (86);
-    r.removeFromBottom (8);
-    auto lfoRow = r.removeFromBottom (28);
-    r.removeFromBottom (4);
-    auto filterRow = r.removeFromBottom (28);
-    r.removeFromBottom (4);
-    auto fxRow = r.removeFromBottom (28);
-    r.removeFromBottom (8);
-    auto block = r.removeFromBottom (62);
-    r.removeFromBottom (8);
+    // The controls + effects block. It is hidden when you ask (the FX button) or when the window is too short to
+    // keep the waveform at least 120px tall - so the waveform and the lanes are always on screen together.
+    constexpr int middleH = 156;
+    const bool showMiddle = ! middleHidden && (r.getHeight() - middleH - 8 >= 120);
+    for (auto* c : middleParts) c->setVisible (showMiddle);
+    panelButton.setButtonText (showMiddle ? "Hide FX" : "Show FX");
 
     // generator
     place (gen2, orderLabel, 40, 0);
@@ -559,73 +573,82 @@ void SliceSamplerEditor::resized()
     place (transport, tempoSlider, 130, 10);
     place (transport, gridOnButton, 90);
 
-    // knobs: pitch, comb filter, bitcrusher
-    const int kw = 104;
-    auto putKnob = [&] (juce::Label& l, juce::Slider& s, int gapAfter = 6)
+    if (showMiddle)
     {
-        auto col = knobRow.removeFromLeft (kw);
-        l.setBounds (col.removeFromTop (16));
-        s.setBounds (col);
-        knobRow.removeFromLeft (gapAfter);
-    };
-    putKnob (samplePitchLabel, samplePitchKnob);
-    putKnob (slicePitchLabel, slicePitchKnob, 24);
-    putKnob (combFreqLabel, combFreqKnob);
-    putKnob (combFbLabel, combFbKnob);
-    putKnob (combMixLabel, combMixKnob, 24);
-    putKnob (crushBitsLabel, crushBitsKnob);
-    putKnob (crushRateLabel, crushRateKnob);
-    putKnob (crushMixLabel, crushMixKnob);
+        auto middle = r.removeFromBottom (middleH);
+        r.removeFromBottom (8);
 
-    // effects: scope + toggles / filter + tape stop / LFO + retrigger
-    place (fxRow, fxTag, 30, 0);
-    place (fxRow, fxScopeBox, 100, 6);
-    place (fxRow, copyFxButton, 130, 16);
-    place (fxRow, revSampleButton, 130);
-    place (fxRow, revSliceButton, 116);
-    place (fxRow, loopSliceButton, 104);
+        // knobs on the right: pitch (column 1), comb filter (top) and bitcrusher (bottom)
+        auto knobArea = middle.removeFromRight (340);
+        middle.removeFromRight (16);
+        const int kw = 85, kh = 78;
+        auto knob = [&] (int col, int rowIdx, juce::Label& l, juce::Slider& s)
+        {
+            juce::Rectangle<int> c (knobArea.getX() + col * kw, knobArea.getY() + rowIdx * kh, kw, kh);
+            l.setBounds (c.removeFromTop (14));
+            s.setBounds (c);
+        };
+        knob (0, 0, samplePitchLabel, samplePitchKnob);
+        knob (0, 1, slicePitchLabel,  slicePitchKnob);
+        knob (1, 0, combFreqLabel,    combFreqKnob);
+        knob (2, 0, combFbLabel,      combFbKnob);
+        knob (3, 0, combMixLabel,     combMixKnob);
+        knob (1, 1, crushBitsLabel,   crushBitsKnob);
+        knob (2, 1, crushRateLabel,   crushRateKnob);
+        knob (3, 1, crushMixLabel,    crushMixKnob);
 
-    place (filterRow, filterTag, 52, 0);
-    place (filterRow, fTypeBox, 100, 6);
-    place (filterRow, fCutoffLabel, 50, 0);
-    place (filterRow, fCutoffSlider, 150, 8);
-    place (filterRow, fResLabel, 36, 0);
-    place (filterRow, fResSlider, 100, 16);
-    place (filterRow, tapeButton, 96, 6);
-    place (filterRow, tapeTimeLabel, 40, 0);
-    place (filterRow, tapeTimeSlider, 130, 6);
-    place (filterRow, tapeStartLabel, 40, 0);
-    place (filterRow, tapeStartSlider, 110);
+        // left: playback, FX scope + toggles, filter + tape stop, LFO + retrigger
+        auto ctl = middle.removeFromTop (28);       middle.removeFromTop (4);
+        auto play = middle.removeFromTop (28);      middle.removeFromTop (4);
+        auto fxRow = middle.removeFromTop (28);     middle.removeFromTop (4);
+        auto filterRow = middle.removeFromTop (28); middle.removeFromTop (4);
+        auto lfoRow = middle.removeFromTop (28);
 
-    place (lfoRow, lfoTag, 40, 0);
-    place (lfoRow, lfoDestBox, 90, 6);
-    place (lfoRow, lfoShapeBox, 86, 6);
-    place (lfoRow, lfoRateLabel, 36, 0);
-    place (lfoRow, lfoRateSlider, 140, 6);
-    place (lfoRow, lfoSyncBox, 80, 10);
-    place (lfoRow, lfoDepthLabel, 46, 0);
-    place (lfoRow, lfoDepthSlider, 130, 16);
-    place (lfoRow, retrigLabel, 50, 0);
-    place (lfoRow, retrigBox, 76);
+        place (ctl, gainLabel, 36, 0);
+        place (ctl, gainSlider, 130, 10);
+        place (ctl, attackLabel, 46, 0);
+        place (ctl, attackSlider, 130, 10);
+        place (ctl, releaseLabel, 56, 0);
+        place (ctl, releaseSlider, 130);
 
-    // playback controls
-    auto ctl = block.removeFromTop (28);
-    place (ctl, gainLabel, 36, 0);
-    place (ctl, gainSlider, 140, 12);
-    place (ctl, attackLabel, 46, 0);
-    place (ctl, attackSlider, 140, 12);
-    place (ctl, releaseLabel, 56, 0);
-    place (ctl, releaseSlider, 140);
-    block.removeFromTop (6);
+        place (play, playTag, 44, 0);
+        place (play, playModeBox, 90, 14);
+        place (play, rootLabel, 74, 0);
+        place (play, rootSlider, 150, 14);
+        place (play, loopButton, 70, 14);
+        place (play, triggerBox, 90, 6);
+        place (play, monoPolyBox, 80);
 
-    auto play = block.removeFromTop (28);
-    place (play, playTag, 44, 0);
-    place (play, playModeBox, 90, 14);
-    place (play, rootLabel, 74, 0);
-    place (play, rootSlider, 150, 14);
-    place (play, loopButton, 70, 14);
-    place (play, triggerBox, 90, 6);
-    place (play, monoPolyBox, 80);
+        place (fxRow, fxTag, 30, 0);
+        place (fxRow, fxScopeBox, 100, 6);
+        place (fxRow, copyFxButton, 130, 16);
+        place (fxRow, revSampleButton, 130);
+        place (fxRow, revSliceButton, 116);
+        place (fxRow, loopSliceButton, 104);
+
+        place (filterRow, filterTag, 52, 0);
+        place (filterRow, fTypeBox, 100, 6);
+        place (filterRow, fCutoffLabel, 46, 0);
+        place (filterRow, fCutoffSlider, 120, 8);
+        place (filterRow, fResLabel, 28, 0);
+        place (filterRow, fResSlider, 90, 12);
+        place (filterRow, tapeButton, 90, 6);
+        place (filterRow, tapeTimeLabel, 34, 0);
+        place (filterRow, tapeTimeSlider, 100, 4);
+        place (filterRow, tapeStartLabel, 36, 0);
+        place (filterRow, tapeStartSlider, 90);
+
+        place (lfoRow, lfoTag, 40, 0);
+        place (lfoRow, lfoDestBox, 90, 6);
+        place (lfoRow, lfoShapeBox, 86, 6);
+        place (lfoRow, lfoRateLabel, 36, 0);
+        place (lfoRow, lfoRateSlider, 120, 6);
+        place (lfoRow, lfoSyncBox, 80, 10);
+        place (lfoRow, lfoDepthLabel, 46, 0);
+        place (lfoRow, lfoDepthSlider, 110, 14);
+        place (lfoRow, retrigLabel, 50, 0);
+        place (lfoRow, retrigBox, 76);
+    }
 
     waveform.setBounds (r);
 }
