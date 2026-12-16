@@ -49,7 +49,9 @@ namespace
         return juce::String (f.filterType) + "|" + juce::String (f.cutoff, 2) + "|" + juce::String (f.res, 3) + "|"
              + juce::String (f.lfoDest) + "|" + juce::String (f.lfoShape) + "|" + juce::String (f.lfoRate, 3) + "|"
              + juce::String (f.lfoSync) + "|" + juce::String (f.lfoDepth, 3) + "|" + juce::String (f.retrig) + "|"
-             + juce::String (f.tapeStop ? 1 : 0) + "|" + juce::String (f.tapeTime, 1) + "|" + juce::String (f.tapeStart, 3);
+             + juce::String (f.tapeStop ? 1 : 0) + "|" + juce::String (f.tapeTime, 1) + "|" + juce::String (f.tapeStart, 3) + "|"
+             + juce::String (f.combFreq, 1) + "|" + juce::String (f.combFb, 3) + "|" + juce::String (f.combMix, 3) + "|"
+             + juce::String (f.crushBits, 2) + "|" + juce::String (f.crushRate, 2) + "|" + juce::String (f.crushMix, 3);
     }
 
     SliceSamplerProcessor::Fx fxFromString (const juce::String& str)
@@ -70,6 +72,15 @@ namespace
             f.tapeStop   = p[9].getIntValue() != 0;
             f.tapeTime   = juce::jlimit (50.f, 4000.f, p[10].getFloatValue());
             f.tapeStart  = juce::jlimit (0.f, 0.95f, p[11].getFloatValue());
+        }
+        if (p.size() >= 18)
+        {
+            f.combFreq  = juce::jlimit (40.f, 2000.f, p[12].getFloatValue());
+            f.combFb    = juce::jlimit (0.f, 0.95f, p[13].getFloatValue());
+            f.combMix   = juce::jlimit (0.f, 1.f, p[14].getFloatValue());
+            f.crushBits = juce::jlimit (2.f, 16.f, p[15].getFloatValue());
+            f.crushRate = juce::jlimit (1.f, 40.f, p[16].getFloatValue());
+            f.crushMix  = juce::jlimit (0.f, 1.f, p[17].getFloatValue());
         }
         return f;
     }
@@ -501,6 +512,12 @@ void SliceSamplerProcessor::startRegion (int slot, int sliceIdx, int start, int 
     *target = Voice();
     target->active = true;
     target->fx = fx;
+    if (fx.combMix > 0.001f)
+    {
+        auto& cs = combState[(int) (target - voices)];
+        std::memset (cs.buf, 0, sizeof (cs.buf));
+        cs.pos = 0;
+    }
     target->note = note;     target->slot = slot;  target->slice = sliceIdx;  target->lane = lane;
     target->start = start;   target->end = end;
     target->reverse = reverse;
@@ -574,6 +591,7 @@ void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int sta
         auto& sd = slots[(size_t) v.slot];
         const int total = sd.buffer.getNumSamples();
         if (total == 0) { v.active = false; continue; }
+        auto& cs = combState[(int) (&v - voices)];
 
         const float* sL = sd.buffer.getReadPointer (0);
         const float* sR = sd.buffer.getReadPointer (1);
@@ -590,6 +608,15 @@ void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int sta
                                               : (double) fx.lfoRate;
         const double lfoInc  = lfoHz * kCtl / hostSampleRate;          // phase advance per control update
         const double tapeStartFrac = (double) juce::jlimit (0.f, 0.95f, fx.tapeStart);
+
+        // bitcrusher + comb filter
+        const bool  crushOn     = fx.crushMix > 0.001f && (fx.crushBits < 15.95f || fx.crushRate > 1.01f);
+        const float crushLevels = std::pow (2.f, juce::jlimit (2.f, 16.f, fx.crushBits) - 1.f);
+        const float crushFactor = juce::jmax (1.f, fx.crushRate);
+        const bool  combOn      = fx.combMix > 0.001f;
+        const float combFb      = juce::jlimit (0.f, 0.95f, fx.combFb);
+        const float combDelay   = juce::jlimit (2.f, (float) (combSize - 4),
+                                                (float) (hostSampleRate / (double) juce::jmax (20.f, fx.combFreq)));
 
         double inc = baseInc;
         float ampMod = 1.f, gL = 1.f, gR = 1.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
@@ -735,6 +762,38 @@ void SliceSamplerProcessor::renderVoices (juce::AudioBuffer<float>& out, int sta
                 --v.xFade;
             }
 
+            if (crushOn)
+            {
+                // sample-rate reduction: hold every Nth sample, then quantise to the chosen bit depth
+                if (v.crushPhase <= 0.f) { v.crushPhase += crushFactor; v.crushHold[0] = l; v.crushHold[1] = r; }
+                v.crushPhase -= 1.f;
+                const float ql = std::round (v.crushHold[0] * crushLevels) / crushLevels;
+                const float qr = std::round (v.crushHold[1] * crushLevels) / crushLevels;
+                l += (ql - l) * fx.crushMix;
+                r += (qr - r) * fx.crushMix;
+            }
+
+            if (combOn)
+            {
+                // feedback comb: y[n] = x[n] + fb * y[n - D], with D = sampleRate / frequency
+                float rp = (float) cs.pos - combDelay;
+                if (rp < 0.f) rp += (float) combSize;
+                const int   c0 = (int) rp;
+                const int   c1 = c0 + 1 >= combSize ? 0 : c0 + 1;
+                const float cf = rp - (float) c0;
+                for (int ch = 0; ch < 2; ++ch)
+                {
+                    float* b = cs.buf[ch];
+                    const float x = ch == 0 ? l : r;
+                    const float d = b[c0] + cf * (b[c1] - b[c0]);
+                    const float y = x + combFb * d;
+                    b[cs.pos] = y;
+                    const float wet = y * (1.f - combFb);                  // keeps the loudness roughly constant
+                    (ch == 0 ? l : r) = x + (wet - x) * fx.combMix;
+                }
+                cs.pos = cs.pos + 1 >= combSize ? 0 : cs.pos + 1;
+            }
+
             if (fType != 0) { l = svf (l, 0); r = svf (r, 1); }
 
             const float fadeLen = juce::jmax (1.f, (float) (48.0 * inc));          // tiny fade at the region end
@@ -873,6 +932,51 @@ int SliceSamplerProcessor::loadRandomSamples()
         for (int attempt = 0; attempt < n; ++attempt)
             if (loadFileIntoSlot (slot, files[(slot + attempt) % n])) { ++loaded; break; }
     return loaded;
+}
+
+//==============================================================================
+// Banks (grid lanes 0..2)
+//==============================================================================
+int SliceSamplerProcessor::findInBank (int slot, int sliceId) const
+{
+    if (slot < 0 || slot >= numSlots) return -1;
+    const juce::ScopedLock lock (dataLock);
+    for (int step = 0; step < maxSteps; ++step)
+    {
+        const auto& c = grid[(size_t) slot][(size_t) step];
+        if (c.filled() && c.sliceId == sliceId) return step;
+    }
+    return -1;
+}
+
+bool SliceSamplerProcessor::addToBank (int slot, int sliceId)
+{
+    if (slot < 0 || slot >= numSlots) return false;
+    const juce::ScopedLock lock (dataLock);
+    if (findSliceById (slot, sliceId) < 0 || findInBank (slot, sliceId) >= 0) return false;
+
+    for (int step = 0; step < maxSteps; ++step)
+    {
+        auto& c = grid[(size_t) slot][(size_t) step];
+        if (! c.filled())
+        {
+            c = Cell();
+            c.slot = slot;
+            c.sliceId = sliceId;
+            ++gridVersion;
+            return true;
+        }
+    }
+    return false;                                      // the bank is full
+}
+
+void SliceSamplerProcessor::removeFromBank (int slot, int sliceId)
+{
+    if (slot < 0 || slot >= numSlots) return;
+    const juce::ScopedLock lock (dataLock);
+    for (auto& c : grid[(size_t) slot])
+        if (c.filled() && c.sliceId == sliceId) c = Cell();
+    ++gridVersion;
 }
 
 //==============================================================================

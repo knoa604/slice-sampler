@@ -54,21 +54,27 @@ void MappedKeyboard::drawBlackNote (int note, juce::Graphics& g, juce::Rectangle
 // Editor
 //==============================================================================
 SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
-    : juce::AudioProcessorEditor (&p), proc (p), waveform (p), grid (p), keyboard (p.keyboardState, p)
+    : juce::AudioProcessorEditor (&p), proc (p), waveform (p), banksView (p, GridView::Mode::banks), loopView (p, GridView::Mode::loop),
+      keyboard (p.keyboardState, p)
 {
     addAndMakeVisible (waveform);
-    addAndMakeVisible (grid);
+    addAndMakeVisible (banksView);
+    addAndMakeVisible (loopView);
     addAndMakeVisible (keyboard);
+    banksView.setPeer (&loopView);                    // bank cells can be dragged down onto the multi lane
+    setWantsKeyboardFocus (true);
     keyboard.setAvailableRange (0, 127);
     keyboard.setLowestVisibleKey (0);
     keyboard.setScrollButtonsVisible (false);
     keyboard.setKeyPressBaseOctave (3);
+    keyboard.setColour (juce::MidiKeyboardComponent::keyDownOverlayColourId, look::marker.withAlpha (0.65f));
+    keyboard.setColour (juce::MidiKeyboardComponent::mouseOverKeyOverlayColourId, juce::Colours::white.withAlpha (0.12f));
 
     for (auto* b : { &loadButton, &folderButton, &prevButton, &nextButton, &randomButton,
                      &fitButton, &exportButton, &unloadButton, &detectButton, &gridButton,
                      &autoBpmButton, &clearButton, &learnButton, &unassignButton, &resetMapButton,
                      &deleteButton, &playButton, &generateButton, &rerollButton, &clearLoopButton,
-                     &clearBankButton, &bankAllButton, &zoomOutButton, &zoomInButton, &zoomSelButton, &rangeSliceButton,
+                     &clearBankButton, &bankAllButton, &flipButton, &zoomOutButton, &zoomInButton, &zoomSelButton, &rangeSliceButton,
                      &rangePlayButton, &rangeToSliceButton, &rangeToLoopButton, &cropButton, &cutButton,
                      &undoButton, &copyFxButton })
         addAndMakeVisible (b);
@@ -146,6 +152,34 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     setupSlider (lfoDepthSlider, lfoDepthLabel, "Depth");
     setupKnob (samplePitchKnob, samplePitchLabel, "SAMPLE PITCH");
     setupKnob (slicePitchKnob, slicePitchLabel, "SLICE PITCH");
+    setupFxKnob (combFreqKnob, combFreqLabel, "COMB FREQ");
+    setupFxKnob (combFbKnob, combFbLabel, "COMB FEEDBACK");
+    setupFxKnob (combMixKnob, combMixLabel, "COMB MIX");
+    setupFxKnob (crushBitsKnob, crushBitsLabel, "CRUSH BITS");
+    setupFxKnob (crushRateKnob, crushRateLabel, "CRUSH RATE");
+    setupFxKnob (crushMixKnob, crushMixLabel, "CRUSH MIX");
+
+    auto percent = [] (double v) { return juce::String ((int) std::lround (v * 100.0)) + " %"; };
+    combFreqKnob.setRange (40.0, 2000.0, 1.0);
+    combFreqKnob.setSkewFactorFromMidPoint (300.0);
+    combFreqKnob.setTextValueSuffix (" Hz");
+    combFreqKnob.setDoubleClickReturnValue (true, 220.0);
+    combFbKnob.setRange (0.0, 0.95, 0.01);
+    combFbKnob.textFromValueFunction = percent;
+    combFbKnob.setDoubleClickReturnValue (true, 0.6);
+    combMixKnob.setRange (0.0, 1.0, 0.01);
+    combMixKnob.textFromValueFunction = percent;
+    combMixKnob.setDoubleClickReturnValue (true, 0.0);
+    crushBitsKnob.setRange (2.0, 16.0, 0.1);
+    crushBitsKnob.textFromValueFunction = [] (double v) { return v >= 15.95 ? juce::String ("off") : juce::String (v, 1) + " bit"; };
+    crushBitsKnob.setDoubleClickReturnValue (true, 16.0);
+    crushRateKnob.setRange (1.0, 40.0, 0.1);
+    crushRateKnob.textFromValueFunction = [] (double v) { return v <= 1.05 ? juce::String ("off") : "/ " + juce::String (v, 1); };
+    crushRateKnob.setDoubleClickReturnValue (true, 1.0);
+    crushMixKnob.setRange (0.0, 1.0, 0.01);
+    crushMixKnob.textFromValueFunction = percent;
+    crushMixKnob.setDoubleClickReturnValue (true, 1.0);
+
     setupLabel (retrigLabel, "Retrig");
     retrigLabel.setJustificationType (juce::Justification::centredRight);
     setupLabel (orderLabel, "Order");
@@ -250,6 +284,13 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
     tapeTimeSlider.onValueChange  = [this] { const float v = (float) tapeTimeSlider.getValue();  editFx ([v] (Fx& f) { f.tapeTime = v; }); };
     tapeStartSlider.onValueChange = [this] { const float v = (float) tapeStartSlider.getValue(); editFx ([v] (Fx& f) { f.tapeStart = v; }); };
     copyFxButton.onClick   = [this] { proc.copyFxToAllSlices(); };
+    combFreqKnob.onValueChange  = [this] { const float v = (float) combFreqKnob.getValue();  editFx ([v] (Fx& f) { f.combFreq = v; }); };
+    combFbKnob.onValueChange    = [this] { const float v = (float) combFbKnob.getValue();    editFx ([v] (Fx& f) { f.combFb = v; }); };
+    combMixKnob.onValueChange   = [this] { const float v = (float) combMixKnob.getValue();   editFx ([v] (Fx& f) { f.combMix = v; }); };
+    crushBitsKnob.onValueChange = [this] { const float v = (float) crushBitsKnob.getValue(); editFx ([v] (Fx& f) { f.crushBits = v; }); };
+    crushRateKnob.onValueChange = [this] { const float v = (float) crushRateKnob.getValue(); editFx ([v] (Fx& f) { f.crushRate = v; }); };
+    crushMixKnob.onValueChange  = [this] { const float v = (float) crushMixKnob.getValue();  editFx ([v] (Fx& f) { f.crushMix = v; }); };
+    flipButton.onClick = [this] { showKeyboard (! keyboardShown); };
 
     zoomOutButton.onClick      = [this] { waveform.zoomBy (2.0); };
     zoomInButton.onClick       = [this] { waveform.zoomBy (0.5); };
@@ -301,8 +342,15 @@ SliceSamplerEditor::SliceSamplerEditor (SliceSamplerProcessor& p)
 
     proc.keyboardState.addListener (this);
 
+    // buttons never steal keyboard focus, so the arrow keys keep working after you click them
+    for (auto* c : getChildren())
+        if (auto* b = dynamic_cast<juce::Button*> (c))
+            b->setMouseClickGrabsKeyboardFocus (false);
+
+    showKeyboard (false);                              // the multi lane is shown by default
+
     setResizable (true, true);
-    setResizeLimits (980, 892, 1800, 1400);
+    setResizeLimits (980, 900, 1800, 1400);
     setSize (1100, 1040);
     startTimerHz (20);
 }
@@ -448,11 +496,11 @@ void SliceSamplerEditor::resized()
     r.removeFromTop (4);
 
     // ---- bottom up ----
-    keyboard.setBounds (r.removeFromBottom (66));
+    // bottom panel: the multi lane - or, flipped, the keyboard (they share the same space)
+    auto bottomPanel = r.removeFromBottom (GridView::panelHeight);
+    loopView.setBounds (bottomPanel);
+    keyboard.setBounds (bottomPanel);
     keyboard.setKeyWidth ((float) keyboard.getWidth() / 75.f);
-    r.removeFromBottom (6);
-
-    grid.setBounds (r.removeFromBottom (GridView::preferredHeight));
     r.removeFromBottom (6);
 
     auto gen2 = r.removeFromBottom (28);
@@ -460,6 +508,12 @@ void SliceSamplerEditor::resized()
     auto gen1 = r.removeFromBottom (28);
     r.removeFromBottom (4);
     auto transport = r.removeFromBottom (28);
+    r.removeFromBottom (6);
+
+    banksView.setBounds (r.removeFromBottom (GridView::panelHeight));
+    r.removeFromBottom (6);
+
+    auto knobRow = r.removeFromBottom (86);
     r.removeFromBottom (8);
     auto lfoRow = r.removeFromBottom (28);
     r.removeFromBottom (4);
@@ -467,14 +521,17 @@ void SliceSamplerEditor::resized()
     r.removeFromBottom (4);
     auto fxRow = r.removeFromBottom (28);
     r.removeFromBottom (8);
+    auto block = r.removeFromBottom (62);
+    r.removeFromBottom (8);
 
+    // generator
     place (gen2, orderLabel, 40, 0);
     place (gen2, orderBox, 130, 10);
     place (gen2, seedLabel, 36, 0);
     place (gen2, seedSlider, 110, 4);
     place (gen2, rerollButton, 56, 10);
     place (gen2, generateButton, 80);
-    place (gen2, clearLoopButton, 84);
+    place (gen2, clearLoopButton, 90);
     place (gen2, clearBankButton, 84, 16);
     place (gen2, bankAllButton, 80);
 
@@ -488,6 +545,8 @@ void SliceSamplerEditor::resized()
     place (gen1, varLabel, 66, 0);
     place (gen1, varSlider, 110);
 
+    // multi lane transport + the flip button
+    flipButton.setBounds (transport.removeFromRight (130));
     place (transport, gridTransTag, 44, 0);
     place (transport, playButton, 66, 10);
     place (transport, stepsLabel, 44, 0);
@@ -499,6 +558,24 @@ void SliceSamplerEditor::resized()
     place (transport, tempoLabel, 50, 0);
     place (transport, tempoSlider, 130, 10);
     place (transport, gridOnButton, 90);
+
+    // knobs: pitch, comb filter, bitcrusher
+    const int kw = 104;
+    auto putKnob = [&] (juce::Label& l, juce::Slider& s, int gapAfter = 6)
+    {
+        auto col = knobRow.removeFromLeft (kw);
+        l.setBounds (col.removeFromTop (16));
+        s.setBounds (col);
+        knobRow.removeFromLeft (gapAfter);
+    };
+    putKnob (samplePitchLabel, samplePitchKnob);
+    putKnob (slicePitchLabel, slicePitchKnob, 24);
+    putKnob (combFreqLabel, combFreqKnob);
+    putKnob (combFbLabel, combFbKnob);
+    putKnob (combMixLabel, combMixKnob, 24);
+    putKnob (crushBitsLabel, crushBitsKnob);
+    putKnob (crushRateLabel, crushRateKnob);
+    putKnob (crushMixLabel, crushMixKnob);
 
     // effects: scope + toggles / filter + tape stop / LFO + retrigger
     place (fxRow, fxTag, 30, 0);
@@ -531,16 +608,7 @@ void SliceSamplerEditor::resized()
     place (lfoRow, retrigLabel, 50, 0);
     place (lfoRow, retrigBox, 76);
 
-    // playback controls (left) + pitch knobs (right)
-    auto block = r.removeFromBottom (96);
-    r.removeFromBottom (8);
-    auto knobs = block.removeFromRight (240);
-    auto k1 = knobs.removeFromLeft (120), k2 = knobs;
-    samplePitchLabel.setBounds (k1.removeFromTop (16));
-    samplePitchKnob.setBounds (k1);
-    slicePitchLabel.setBounds (k2.removeFromTop (16));
-    slicePitchKnob.setBounds (k2);
-
+    // playback controls
     auto ctl = block.removeFromTop (28);
     place (ctl, gainLabel, 36, 0);
     place (ctl, gainSlider, 140, 12);
@@ -691,14 +759,14 @@ void SliceSamplerEditor::clearLoop()
 void SliceSamplerEditor::clearBank()
 {
     auto g = proc.getGrid();
-    for (auto& c : g[(size_t) grid.getActiveBank()]) c = Cell();
+    for (auto& c : g[(size_t) proc.getActiveSlot()]) c = Cell();
     proc.setGrid (g);
 }
 
 // Every slice of the active sample goes into its bank (the first 32; a bank has 32 cells).
 void SliceSamplerEditor::bankAll()
 {
-    const int slot = grid.getActiveBank();
+    const int slot = proc.getActiveSlot();
     if (! proc.isSlotLoaded (slot)) return;
 
     const auto slices = proc.getSlices (slot);
@@ -735,6 +803,8 @@ void SliceSamplerEditor::syncFxControls()
     for (auto* s : { &fCutoffSlider, &fResSlider, &tapeTimeSlider, &tapeStartSlider, &lfoRateSlider, &lfoDepthSlider })
         s->setEnabled (haveTarget);
     tapeButton.setEnabled (haveTarget);
+    for (auto* k : { &combFreqKnob, &combFbKnob, &combMixKnob, &crushBitsKnob, &crushRateKnob, &crushMixKnob })
+        k->setEnabled (haveTarget);
     copyFxButton.setEnabled (haveTarget && perSlice);
 
     auto setCombo = [] (juce::ComboBox& c, int index)
@@ -758,6 +828,12 @@ void SliceSamplerEditor::syncFxControls()
     setSlider (tapeStartSlider, fx.tapeStart);
     setSlider (lfoRateSlider, fx.lfoRate);
     setSlider (lfoDepthSlider, fx.lfoDepth);
+    setSlider (combFreqKnob, fx.combFreq);
+    setSlider (combFbKnob, fx.combFb);
+    setSlider (combMixKnob, fx.combMix);
+    setSlider (crushBitsKnob, fx.crushBits);
+    setSlider (crushRateKnob, fx.crushRate);
+    setSlider (crushMixKnob, fx.crushMix);
     tapeButton.setToggleState (fx.tapeStop, juce::dontSendNotification);
 }
 
@@ -784,6 +860,8 @@ void SliceSamplerEditor::updateInfoLabel()
 
 void SliceSamplerEditor::timerCallback()
 {
+    if (! focusGrabbed && isShowing()) { grabKeyboardFocus(); focusGrabbed = true; }
+
     const int learned = learnedNote.exchange (-1);
     if (learned >= 0 && learning.load()) finishLearn (learned);
 
@@ -849,7 +927,7 @@ void SliceSamplerEditor::loadFile (const juce::File& f)
     if (proc.loadFile (f))
         proc.setSampleFolder (f.getParentDirectory());           // Next / Prev / Random work from here
     else
-        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, "Couldn't load file",
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::NoIcon, "Couldn't load file",
                                                 "Unsupported or unreadable file:\n" + f.getFullPathName());
 }
 
@@ -1009,4 +1087,101 @@ void SliceSamplerEditor::cropOrCut (bool crop)
         return;
     }
     waveform.clearRange();
+}
+
+//==============================================================================
+// Bottom panel flip, and keyboard navigation
+//==============================================================================
+void SliceSamplerEditor::showKeyboard (bool show)
+{
+    keyboardShown = show;
+    keyboard.setVisible (show);
+    loopView.setVisible (! show);
+    flipButton.setButtonText (show ? "Show multi lane" : "Show keyboard");
+}
+
+void SliceSamplerEditor::setupFxKnob (juce::Slider& s, juce::Label& l, const juce::String& text)
+{
+    s.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+    s.setTextBoxStyle (juce::Slider::TextBoxBelow, false, 80, 18);
+    s.setColour (juce::Slider::rotarySliderFillColourId, look::marker);
+    s.setColour (juce::Slider::thumbColourId, juce::Colours::white);
+    setupLabel (l, text);
+    l.setJustificationType (juce::Justification::centred);
+    addAndMakeVisible (s);
+}
+
+bool SliceSamplerEditor::keyPressed (const juce::KeyPress& k)
+{
+    if (k == juce::KeyPress::leftKey)   { stepSlice (-1);   return true; }
+    if (k == juce::KeyPress::rightKey)  { stepSlice (1);    return true; }
+    if (k == juce::KeyPress::upKey)     { stepPlatter (-1); return true; }
+    if (k == juce::KeyPress::downKey)   { stepPlatter (1);  return true; }
+    if (k == juce::KeyPress::returnKey) { toggleBankSelected(); return true; }
+    return false;
+}
+
+// Plays the selected slice for a moment so you can hear it as you step through (the slice itself decides how long).
+void SliceSamplerEditor::auditionSelected()
+{
+    const int slot = proc.getActiveSlot(), idx = proc.getSelected();
+    if (! proc.isSlotLoaded (slot) || idx < 0 || idx >= proc.getNumSlices()) return;
+
+    proc.previewSlice (slot, idx, 0, true);
+    juce::Component::SafePointer<SliceSamplerEditor> safe (this);
+    juce::Timer::callAfterDelay (500, [safe, slot, idx]
+    {
+        if (safe != nullptr) safe->proc.previewSlice (slot, idx, 0, false);      // releases gated / looping slices
+    });
+}
+
+// Left / Right: previous / next slice of the active sample, in the order they sit in the waveform.
+void SliceSamplerEditor::stepSlice (int direction)
+{
+    const auto sl = proc.getSlices();
+    if (sl.empty()) return;
+
+    std::vector<int> order (sl.size());
+    for (size_t i = 0; i < order.size(); ++i) order[i] = (int) i;
+    std::stable_sort (order.begin(), order.end(), [&] (int a, int b) { return sl[(size_t) a].start < sl[(size_t) b].start; });
+
+    const int n = (int) order.size(), sel = proc.getSelected();
+    int pos = -1;
+    for (int i = 0; i < n; ++i) if (order[(size_t) i] == sel) pos = i;
+    pos = pos < 0 ? (direction > 0 ? 0 : n - 1) : (pos + (direction > 0 ? 1 : -1) + n) % n;
+
+    proc.setSelected (order[(size_t) pos]);
+    waveform.scrollToSelected();
+    auditionSelected();
+}
+
+// Up / Down: previous / next sample platter (empty ones are skipped).
+void SliceSamplerEditor::stepPlatter (int direction)
+{
+    const int n = SliceSamplerProcessor::numSlots;
+    int slot = proc.getActiveSlot();
+    for (int i = 0; i < n; ++i)
+    {
+        slot = (slot + (direction > 0 ? 1 : -1) + n) % n;
+        if (proc.isSlotLoaded (slot))
+        {
+            proc.setActiveSlot (slot);
+            waveform.scrollToSelected();
+            auditionSelected();
+            return;
+        }
+    }
+}
+
+// Enter: keep the selected slice (add it to its bank), or drop it again if it is already there.
+void SliceSamplerEditor::toggleBankSelected()
+{
+    const int slot = proc.getActiveSlot();
+    const auto sl = proc.getSlices();
+    const int sel = proc.getSelected();
+    if (! proc.isSlotLoaded (slot) || sel < 0 || sel >= (int) sl.size()) return;
+
+    const int id = sl[(size_t) sel].id;
+    if (proc.findInBank (slot, id) >= 0) proc.removeFromBank (slot, id);
+    else                                 proc.addToBank (slot, id);
 }

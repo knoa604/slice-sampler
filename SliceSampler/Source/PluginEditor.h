@@ -33,6 +33,10 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
+    // Left / Right = previous / next slice, Up / Down = previous / next sample platter, Enter = keep the slice
+    // (add it to / remove it from its bank).
+    bool keyPressed (const juce::KeyPress&) override;
+
 private:
     using Fx        = SliceSamplerProcessor::Fx;
     using SliderAtt = juce::AudioProcessorValueTreeState::SliderAttachment;
@@ -62,6 +66,12 @@ private:
     void rangeToNewSlice (bool loop);
     void cropOrCut (bool crop);
     void syncFxControls();
+    void stepSlice (int direction);
+    void stepPlatter (int direction);
+    void toggleBankSelected();
+    void auditionSelected();
+    void showKeyboard (bool show);                  // the bottom panel is either the multi lane or the keyboard
+    void setupFxKnob (juce::Slider&, juce::Label&, const juce::String& text);
     void editFx (const std::function<void (Fx&)>&);
 
     void setupSlider (juce::Slider&, juce::Label&, const juce::String& text, const juce::String& suffix = {});
@@ -71,8 +81,8 @@ private:
 
     SliceSamplerProcessor& proc;
     WaveformView waveform;
-    GridView grid;
-    MappedKeyboard keyboard;
+    GridView banksView, loopView;                   // the three banks, and the multi lane (bottom panel)
+    MappedKeyboard keyboard;                        // flips in over the multi lane
 
     // file / slots
     juce::TextButton loadButton { "Load..." }, fitButton { "Fit" }, exportButton { "Export slices..." },
@@ -105,6 +115,11 @@ private:
     juce::Label playTag, gainLabel, attackLabel, releaseLabel, rootLabel, samplePitchLabel, slicePitchLabel;
     juce::Slider gainSlider, attackSlider, releaseSlider, rootSlider, samplePitchKnob, slicePitchKnob;
     juce::ComboBox playModeBox, triggerBox, monoPolyBox;
+    juce::TextButton flipButton { "Show keyboard" };
+
+    // comb filter + bitcrusher knobs (part of the per slice / per sample effects)
+    juce::Label combFreqLabel, combFbLabel, combMixLabel, crushBitsLabel, crushRateLabel, crushMixLabel;
+    juce::Slider combFreqKnob, combFbKnob, combMixKnob, crushBitsKnob, crushRateKnob, crushMixKnob;
     juce::ToggleButton loopButton { "Loop" };
 
     // effects (the controls edit the selected slice, or the whole sample, depending on the FX scope)
@@ -128,7 +143,7 @@ private:
     juce::ComboBox algoBox, presetBox, orderBox;
     juce::Slider hitsSlider, rotSlider, varSlider, seedSlider;
     juce::TextButton generateButton { "Generate" }, rerollButton { "Reroll" },
-                     clearLoopButton { "Clear loop" }, clearBankButton { "Clear bank" }, bankAllButton { "Bank all" };
+                     clearLoopButton { "Clear multi" }, clearBankButton { "Clear bank" }, bankAllButton { "Bank all" };
 
     std::unique_ptr<SliderAtt> sensAtt, bpmAtt, gainAtt, attackAtt, releaseAtt, startAtt, rootAtt,
                                samplePitchAtt, stepsAtt, swingAtt, tempoAtt;
@@ -139,7 +154,7 @@ private:
     std::atomic<bool> learning { false };
     std::atomic<int> learnedNote { -1 };
     int lastStartVal = 36, lastSlot = -1, rangeSlot = 0;
-    bool rangePlaying = false;
+    bool rangePlaying = false, keyboardShown = false, focusGrabbed = false;
     juce::String lastFileLabel, lastInfo;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SliceSamplerEditor)

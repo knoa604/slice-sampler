@@ -37,6 +37,7 @@ public:
     void rangeFromSelectedSlice();
 
     void deleteSelected();
+    void scrollToSelected();                  // bring the selected slice into view (used by the arrow-key navigation)
 
     void paint (juce::Graphics&) override;
     void resized() override;

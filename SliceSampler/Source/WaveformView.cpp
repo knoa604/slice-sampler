@@ -323,6 +323,13 @@ void WaveformView::paint (juce::Graphics& g)
     const auto lanes = computeLanes (sl, laneCount);
     const int top = rulerH + laneCount * laneH + 3;
 
+    // slices that are in this sample's bank (picked for the multi lane) get a pink dot
+    std::vector<int> banked;
+    {
+        const auto gridNow = proc.getGrid();
+        for (const auto& c : gridNow[(size_t) slot]) if (c.filled()) banked.push_back (c.sliceId);
+    }
+
     auto isActive = [&] (size_t i)
     {
         return i < 64 ? ((seenLo >> i) & 1) != 0 : ((seenHi >> (i - 64)) & 1) != 0;
@@ -415,6 +422,13 @@ void WaveformView::paint (juce::Graphics& g)
         g.setColour (selected ? look::marker.brighter (0.4f) : sc.withAlpha (0.85f));
         g.drawRect (strip, 1.f);
 
+        const bool isBanked = std::find (banked.begin(), banked.end(), sl[i].id) != banked.end();
+        if (isBanked && strip.getWidth() > 12.f)
+        {
+            g.setColour (selected ? juce::Colours::black : look::marker);
+            g.fillEllipse (strip.getX() + 3.f, strip.getCentreY() - 3.f, 6.f, 6.f);
+        }
+
         if (strip.getWidth() > 24.f)
         {
             juce::String label = juce::String ((int) i + 1);
@@ -424,7 +438,8 @@ void WaveformView::paint (juce::Graphics& g)
             if (sl[i].reverse) label += "  REV";
             if (sl[i].loop)    label += "  LOOP";
             g.setColour (selected ? juce::Colours::black : juce::Colours::white.withAlpha (0.92f));
-            g.drawText (label, strip.reduced (3.f, 0.f), juce::Justification::centredLeft, true);
+            g.drawText (label, strip.reduced (3.f, 0.f).withTrimmedLeft (isBanked ? 9.f : 0.f),
+                        juce::Justification::centredLeft, true);
         }
     };
     for (size_t i = 0; i < sl.size(); ++i) if ((int) i != sel) drawStrip (i);
@@ -488,6 +503,21 @@ void WaveformView::eraseAndCommit (std::vector<Slice> sl, int idx)
     else if (sel > idx) --sel;
     proc.commitSlices (sl);
     proc.setSelected (sel);
+}
+
+void WaveformView::scrollToSelected()
+{
+    const auto sl = proc.getSlices();
+    const int sel = proc.getSelected();
+    if (sel < 0 || sel >= (int) sl.size()) return;
+
+    const double s = sl[(size_t) sel].start, e = sl[(size_t) sel].end;
+    if (s >= viewStart && e <= viewStart + viewLen) return;               // already fully visible
+
+    const double len = e - s;
+    viewStart = len < viewLen ? s - (viewLen - len) * 0.5 : s - viewLen * 0.1;
+    clampView();
+    repaint();
 }
 
 void WaveformView::deleteSelected()

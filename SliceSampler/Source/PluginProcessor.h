@@ -1,6 +1,7 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <array>
+#include <cstring>
 #include <atomic>
 #include <vector>
 
@@ -30,6 +31,16 @@ public:
         bool tapeStop = false;
         float tapeTime = 600.f;        // ms the slowdown takes
         float tapeStart = 0.5f;        // where it begins, as a fraction of the slice
+
+        // comb filter: a short feedback delay that rings at combFreq (mix 0 = off)
+        float combFreq = 220.f;        // Hz
+        float combFb = 0.6f;           // feedback, 0..0.95
+        float combMix = 0.f;
+
+        // bitcrusher (off when bits = 16 and rate = 1)
+        float crushBits = 16.f;        // bit depth, 2..16
+        float crushRate = 1.f;         // sample-rate reduction: keep every Nth sample, 1..40
+        float crushMix = 1.f;
     };
 
     // A slice is an independent region of one sample. `id` is stable, so grid cells keep pointing
@@ -115,6 +126,11 @@ public:
     void copyFxToAllSlices();                          // current slice's effects -> every slice of this sample
 
     bool isSampleReversed (int slot) const { return pReverse[juce::jlimit (0, numSlots - 1, slot)]->load() > 0.5f; }
+    // ---- Banks (the first three grid lanes): the slices you picked from each sample ----
+    int  findInBank (int slot, int sliceId) const;           // step in the bank, or -1
+    bool addToBank (int slot, int sliceId);                  // false if it is already there or the bank is full
+    void removeFromBank (int slot, int sliceId);
+
     int  getSelected (int slot) const { return slots[(size_t) juce::jlimit (0, numSlots - 1, slot)].selected.load(); }
 
     void setSliceReverse (int index, bool on);
@@ -205,6 +221,7 @@ private:
         bool active = false, releasing = false, loop = false, reverse = false;
         Fx fx;                                             // effects snapshot taken when the voice started
         float tapeSpeed = 1.f, tapeStep = 0.f;             // tape stop: playback speed 1 -> 0
+        float crushPhase = 0.f, crushHold[2] { 0.f, 0.f }; // bitcrusher sample-and-hold
         bool tapeActive = false, tapeByRelease = false;
         int note = -1, slot = 0, slice = -1, lane = -1;    // lane >= 0: started by the grid
         double pos = 0.0, start = 0.0, end = 0.0, ratio = 1.0;
@@ -220,6 +237,14 @@ private:
         double lfoPhase = 0.0;
         float lfoHold = 0.f;
         int ctlCount = 0;
+    };
+
+    static constexpr int combSize = 8192;              // comb delay line length (covers 40 Hz up to 192 kHz)
+    struct CombState
+    {
+        float buf[2][combSize];
+        int pos = 0;
+        CombState() { std::memset (buf, 0, sizeof (buf)); }
     };
 
     struct PreviewEvent { int slot = 0, slice = 0, semis = 0; bool on = true; int start = -1, end = -1; };
@@ -261,6 +286,7 @@ private:
     juce::Random rng;                   // audio thread only
 
     Voice voices[maxVoices];
+    CombState combState[maxVoices];                    // one delay line per voice (cleared when a voice starts)
     int stealIndex = 0;
 
     juce::AbstractFifo previewFifo { 64 };

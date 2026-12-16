@@ -6,9 +6,9 @@ namespace look
     inline const juce::Colour bg      { 0xff14161a };
     inline const juce::Colour waveBg  { 0xff0f1115 };
     inline const juce::Colour accent  { 0xff4fd1c5 };
-    inline const juce::Colour marker  { 0xffff7a9c };   // selection, markers, handles (coral pink - no yellow in the UI)
+    inline const juce::Colour marker  { 0xffff3ea5 };   // selection, markers, handles: bright pink (no yellow anywhere)
     inline const juce::Colour dim     { 0xff8a919c };
-    inline const juce::Colour loopCol { 0xffe6ebf2 };   // the loop lane
+    inline const juce::Colour loopCol { 0xffe6ebf2 };   // the multi lane
 
     // Each sample has its own colour family (A greens, B purples, C blues). Slices step through the shades,
     // so every transient has a colour of its own, and the waveform fades (ombre) from one slice's colour to the next.

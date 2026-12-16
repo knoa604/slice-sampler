@@ -4,31 +4,33 @@
 #include <tuple>
 
 //==============================================================================
-// Three BANK rows (one per sample) above the LOOP lane.
+// One component, two roles (the editor creates one of each):
 //
-//   BANKS (rows A, B, C): the slices you want to use. A bank only holds slices of its own sample and is
-//   never played by the transport - it is the pool the generator draws from.
+//   Mode::banks - three thin rows, one per sample (A, B, C). A BANK is the set of slices you picked from that sample.
+//   It only holds slices of its own sample, is never played by the transport, and Generate never changes it.
 //     click a row label          -> make that sample active
 //     click an empty bank cell   -> add the slice currently selected in the waveform (no duplicates)
 //     click a filled bank cell   -> select it (the waveform jumps to the slice) + audition
-//     drag a bank cell           -> within its bank: move it.  Onto the LOOP lane: copy it there (the bank keeps it)
+//     drag a bank cell           -> within its bank: move it.  Onto the multi lane: copy it there (the bank keeps it)
 //     right-click / Cmd-click    -> remove it from the bank
 //
-//   LOOP (bottom lane): the arrangement that plays. It holds slices from any bank.
+//   Mode::loop - the MULTI LANE: the arrangement that plays, and the only lane that mixes slices from several samples.
 //     click an empty cell        -> place the slice selected in the waveform (it is added to its bank if needed)
 //     click a filled cell        -> select + audition.  Shift-click: overwrite with the selected slice
 //     drag a cell sideways       -> move it (Alt/Option-drag = copy)
 //     right-click / Cmd-click    -> clear it (Delete/Backspace clears the selected cell)
 //     mouse wheel on a cell      -> pitch +/- 1 semitone (Shift+wheel = velocity, Alt+wheel = repeats)
-//     Up / Down arrow            -> pitch,   Left / Right arrow -> repeat count (1..8),   R -> reverse
+//     with a cell selected:  Up / Down = pitch,  Left / Right = repeat count (1..8),  R = reverse,  Esc = deselect
 //
-//   Filled cells show a mini waveform of their slice (mirrored if it plays backwards, repeated for retriggers).
+// Filled cells show a mini waveform of their slice (mirrored if it plays backwards, repeated for retriggers).
 class GridView : public juce::Component, private juce::Timer
 {
 public:
-    explicit GridView (SliceSamplerProcessor&);
+    enum class Mode { banks, loop };
 
-    int getActiveBank() const;                        // the active sample = the bank the bank buttons act on
+    GridView (SliceSamplerProcessor&, Mode);
+
+    void setPeer (GridView* other) { peer = other; }    // the banks view hands slices to the multi lane view
 
     void paint (juce::Graphics&) override;
     void mouseDown (const juce::MouseEvent&) override;
@@ -37,10 +39,10 @@ public:
     void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails&) override;
     bool keyPressed (const juce::KeyPress&) override;
 
-    static constexpr int preferredHeight = 168;       // 3 bank rows + step numbers + the loop lane
+    static constexpr int panelHeight = 92;
 
 private:
-    static constexpr float labelW = 90.f, bankRowH = 30.f, gapH = 8.f, stepHeaderH = 14.f;
+    static constexpr float labelW = 90.f, bankRowH = 30.f, stepHeaderH = 14.f;
     static constexpr int bankCols = SliceSamplerProcessor::maxSteps;
 
     void timerCallback() override;
@@ -49,9 +51,7 @@ private:
     bool cellAt (int x, int y, int& lane, int& step) const;
     juce::Rectangle<float> cellRect (int lane, int step) const;
     void nudgeCell (int step, int semisDelta, float velDelta, int retrigDelta = 0, bool flipReverse = false);
-
-    static int findInBank (const SliceSamplerProcessor::Grid&, int slot, int sliceId);   // step or -1
-    void addToBank (int slot, int sliceId);
+    void setDropStep (int step);
     void audition (int slot, int sliceIdx, int semis);
 
     // Mini waveform of a slice (min/max per bucket, normalised to the slice's own peak), cached so painting stays cheap.
@@ -60,7 +60,10 @@ private:
     std::map<std::tuple<int, int, int, int, int, int>, Peaks> peakCache;
 
     SliceSamplerProcessor& proc;
+    Mode mode;
+    GridView* peer = nullptr;
     int selLane = 0, selStep = -1;                    // the selected cell
+    int dropStep = -1;                                // drop highlight while a bank cell is dragged over this (multi lane) view
 
     bool dragActive = false;
     int dragFromLane = -1, dragFromStep = -1, dragToLane = -1, dragToStep = -1;
